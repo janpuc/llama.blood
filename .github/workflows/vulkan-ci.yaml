@@ -32,15 +32,18 @@ jobs:
           blood pkg fetch
           blood build bcpp.main --release -o blood_cpp
           blood build llama_blood_server.main --release -o llama-blood-server
-          ls -lh blood_cpp llama-blood-server
+          blood build gate0.main --release -o gate0_run
+          blood build gate1.main --release -o gate1_run
+          ls -lh blood_cpp llama-blood-server gate0_run gate1_run
 
-      - name: Run Vulkan selfcheck and GPU tests on Mesa Lavapipe
+      - name: Run Vulkan selfcheck and full NumPy kernel parity suite on Mesa Lavapipe
         env:
           LLAMA_BLOOD_VK_DEVICE: llvmpipe
         run: |
           ./blood_cpp selfcheck
-          blood test server -k "kv"
-          blood test src -k "import" || true
+          python3 -m venv .venv
+          .venv/bin/pip install -q numpy gguf
+          .venv/bin/python tests/kernel_cases_v2.py
 
   docker-publish:
     needs: vulkan-verify
