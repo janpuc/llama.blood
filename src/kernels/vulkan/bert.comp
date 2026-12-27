@@ -30,6 +30,8 @@ void main() {
 #if defined(OP_LAYER_NORM)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 shared float part[64];
+shared float s_mean;
+shared float s_inv;
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -55,10 +57,10 @@ void main() {
         float s = 0.0;
         for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) s += part[i];
         s = subgroupAdd(s);
-        if (gl_SubgroupInvocationID == 0u) part[0] = s / float(n_embd);
+        if (gl_SubgroupInvocationID == 0u) s_mean = s / float(n_embd);
     }
     barrier();
-    float mean = part[0];
+    float mean = s_mean;
 
     float var_sum = 0.0;
     k = 0u;
@@ -73,10 +75,10 @@ void main() {
         float s = 0.0;
         for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) s += part[i];
         s = subgroupAdd(s);
-        if (gl_SubgroupInvocationID == 0u) part[0] = inversesqrt(s / float(n_embd) + eps);
+        if (gl_SubgroupInvocationID == 0u) s_inv = inversesqrt(s / float(n_embd) + eps);
     }
     barrier();
-    float inv = part[0];
+    float inv = s_inv;
 
     Vec4Buf wr = Vec4Buf(pc.ptr[1]);
     Vec4Buf br = Vec4Buf(pc.ptr[2]);
@@ -92,6 +94,8 @@ void main() {
 #if defined(OP_ADD_LAYER_NORM)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 shared float part[64];
+shared float s_mean;
+shared float s_inv;
 
 // Fused Post-LN residual + projection bias + LayerNorm:
 // out[row] = LayerNorm(x[row] + r[row] + r_bias, w, b).
@@ -121,10 +125,10 @@ void main() {
         float s = 0.0;
         for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) s += part[i];
         s = subgroupAdd(s);
-        if (gl_SubgroupInvocationID == 0u) part[0] = s / float(n_embd);
+        if (gl_SubgroupInvocationID == 0u) s_mean = s / float(n_embd);
     }
     barrier();
-    float mean = part[0];
+    float mean = s_mean;
 
     float var_sum = 0.0;
     k = 0u;
@@ -139,10 +143,10 @@ void main() {
         float s = 0.0;
         for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) s += part[i];
         s = subgroupAdd(s);
-        if (gl_SubgroupInvocationID == 0u) part[0] = inversesqrt(s / float(n_embd) + eps);
+        if (gl_SubgroupInvocationID == 0u) s_inv = inversesqrt(s / float(n_embd) + eps);
     }
     barrier();
-    float inv = part[0];
+    float inv = s_inv;
 
     Vec4Buf wr = Vec4Buf(pc.ptr[2]);
     Vec4Buf br = Vec4Buf(pc.ptr[3]);
