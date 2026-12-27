@@ -173,25 +173,40 @@ void decode8_bf16(uint64_t row, uint k, uint part, out float w[8]) {
     }
 }
 
-// NumPy-compatible Cody-Waite float32 cos/sin for exact RoPE rounding parity.
-// Splits pi/2 into four exact 8-bit-mantissa chunks (c0..c2) plus full float32 tail (c3)
-// so every q * c_k product is exact in float32 without needing hardware FMA.
+// Pure float32 Dekker TwoProd + Knuth TwoSum exact FMA (hardware-FMA independent).
+float exact_fma(float a, float b, float c) {
+    precise float ca = a * 4097.0;
+    precise float ah = ca - (ca - a);
+    precise float al = a - ah;
+    precise float cb = b * 4097.0;
+    precise float bh = cb - (cb - b);
+    precise float bl = b - bh;
+    precise float p = a * b;
+    precise float e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    precise float s = p + c;
+    precise float v = s - p;
+    precise float t = (p - (s - v)) + (c - v);
+    precise float res = s + (t + e);
+    return res;
+}
+
+// NumPy 2.3 Cody-Waite float32 cos/sin using exact_fma for bit-exact RoPE parity
+// across all Vulkan drivers (Lavapipe, AMD RADV, Intel ANV, NVIDIA).
 vec2 np_cos_sin(float x) {
-    precise float q = roundEven(x * uintBitsToFloat(0x3f22f983u)); // 2 / pi
-    precise float r = x - q * uintBitsToFloat(0x3fc90000u);        // c0 (8-bit mantissa)
-    r = r - q * uintBitsToFloat(0x39fd0000u);                      // c1 (8-bit mantissa)
-    r = r - q * uintBitsToFloat(0x35aa0000u);                      // c2 (8-bit mantissa)
-    r = r - q * uintBitsToFloat(0x30885a30u);                      // c3 (tail to 54 bits)
+    precise float q = roundEven(x * uintBitsToFloat(0x3f22f983u)); // 0x1.45f306p-1
+    precise float r = exact_fma(q, -uintBitsToFloat(0x3fc90fd8u), x);   // -0x1.921fb0p+00
+    r = exact_fma(q, -uintBitsToFloat(0x34a8885au), r);                 // -0x1.5110b4p-22
+    r = exact_fma(q, -uintBitsToFloat(0x27c234c4u), r);                 // -0x1.846988p-48
     precise float r2 = r * r;
-    precise float cp = fma(uintBitsToFloat(0x37cc730bu), r2, -uintBitsToFloat(0x3ab6036eu));
-    cp = fma(cp, r2, uintBitsToFloat(0x3d2aaa9eu));
-    cp = fma(cp, r2, -0.5);
-    cp = fma(cp, r2, 1.0);
-    precise float sp = fma(uintBitsToFloat(0x363e9ddeu), r2, -uintBitsToFloat(0x395035ddu));
-    sp = fma(sp, r2, uintBitsToFloat(0x3c0888cdu));
-    sp = fma(sp, r2, -uintBitsToFloat(0x3e2aaaabu));
+    precise float cp = exact_fma(uintBitsToFloat(0x37cc730bu), r2, -uintBitsToFloat(0x3ab6036eu));
+    cp = exact_fma(cp, r2, uintBitsToFloat(0x3d2aaa9eu));
+    cp = exact_fma(cp, r2, -0.5);
+    cp = exact_fma(cp, r2, 1.0);
+    precise float sp = exact_fma(uintBitsToFloat(0x363e9ddeu), r2, -uintBitsToFloat(0x395035ddu));
+    sp = exact_fma(sp, r2, uintBitsToFloat(0x3c0888cdu));
+    sp = exact_fma(sp, r2, -uintBitsToFloat(0x3e2aaaabu));
     sp = sp * r2;
-    sp = fma(sp, r, r);
+    sp = exact_fma(sp, r, r);
     int iq = int(roundEven(q));
     int ic = iq + 1;
     float s = (iq & 1) == 0 ? sp : cp;
