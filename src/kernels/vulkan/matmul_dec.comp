@@ -4,28 +4,28 @@
 
 // Quantized decode matmul: Y [M, n_out] = X [M, n_in] * W^T.
 // Compiled per (FMT, M, OUT_TILE, THREADS) via tools/build_vulkan.sh.
-// For M == 1 Q4_K and Q6_K (THREADS=128, OUT_TILE=16):
-//   Two 64-thread halves (1 Vega 11 wave64 each) each own 8 output rows, processed in
-//   2 batches of 4 rows. All 64 lanes cooperate on 4 contiguous 256-weight superblocks
-//   of ONE row at a time (16 lanes/superblock, 8 contiguous bytes/lane -> 576B/840B
-//   contiguous DRAM burst per wave64, 4x X register reuse, ~30 VGPRs -> 8 waves/SIMD,
-//   zero workgroup barriers on wave64 via hardware subgroupAdd).
+// For M == 1 Q4_K and Q6_K (THREADS=128, OUT_TILE=4):
+//   Two 64-thread halves (1 Vega 11 wave64 each) each compute 2 output rows in parallel
+//   (4x more wavefronts on 1024/2048-wide layer matrices, ~24 VGPRs -> 100% occupancy).
+//   All 64 lanes cooperate on 4 contiguous 256-weight superblocks (16 lanes/superblock,
+//   8 contiguous bytes/lane via uvec2 burst, subgroup header broadcast, back-to-back
+//   2-row loads for MLP, hardware subgroupAdd reduction with zero workgroup barriers).
 
 #ifndef M_ROWS
 #define M_ROWS 1
 #endif
 #ifndef OUT_TILE
-#define OUT_TILE 16
+#define OUT_TILE 4
 #endif
 #ifndef THREADS
 #define THREADS 128
 #endif
 
-const uint S_PER_COL = THREADS / OUT_TILE; // 8 for r1/r16, 16 or 32 for r8
+const uint S_PER_COL = THREADS / OUT_TILE; // 32 for r1, 8 for r16, 16 or 32 for r8
 
 layout(local_size_x = THREADS, local_size_y = 1, local_size_z = 1) in;
 
-// Reduction scratchpad (used for S_PER_COL > 8 or small-subgroup fallback).
+// Reduction scratchpad (used for small-subgroup fallback).
 shared float red[OUT_TILE * S_PER_COL * M_ROWS];
 
 void decode8_fmt(uint64_t row, uint k, uint part, out float w[8]) {
@@ -78,15 +78,16 @@ void main() {
     uint64_t x_base = pc.ptr[1];
     uint64_t y_base = pc.ptr[2];
 
-#if M_ROWS == 1 && S_PER_COL == 8 && (defined(FMT_Q4_K) || defined(FMT_Q6_K))
-    // Wave64-coalesced 1-row-per-wavefront path (16 lanes per 256-weight superblock,
-    // 4 superblocks in parallel across 64 lanes, 4 rows per batch reusing X in registers).
+#if M_ROWS == 1 && OUT_TILE == 4 && THREADS == 128 && (defined(FMT_Q4_K) || defined(FMT_Q6_K))
+    // High-occupancy wave64 path: 2 output rows per 64-lane wavefront (4 rows per WG).
     uint half_id = tid >> 6u;       // 0 or 1
     uint lane = tid & 63u;          // 0..63
     uint blk_id = lane >> 4u;       // 0..3 (4 contiguous superblocks per wave64)
     uint sub16 = lane & 15u;        // 0..15 (16 lanes per 256-weight superblock)
     uint n_blocks = n_in >> 8u;
-    uint wg_col0 = gl_WorkGroupID.x * OUT_TILE + half_id * 8u;
+    uint row0 = gl_WorkGroupID.x * 4u + half_id * 2u;
+    uint64_t w0_base = pc.ptr[0] + uint64_t(row0) * uint64_t(row_bytes);
+    uint64_t w1_base = w0_base + uint64_t(row_bytes);
 
 #if defined(FMT_Q4_K)
     uint pair = sub16 >> 2u;        // 0..3
@@ -115,87 +116,132 @@ void main() {
     uint64_t sc_hi_off = 192ul + uint64_t(8u * h + 2u * s_hi + half16);
 #endif
 
-    for (uint batch = 0u; batch < 2u; batch++) {
-        uint row0 = wg_col0 + batch * 4u;
-        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
 
-        for (uint k_blk = blk_id; k_blk < n_blocks; k_blk += 4u) {
-            uint k0 = k_blk << 8u;
-            ROVec4Buf xrl = ROVec4Buf(x_base + uint64_t(k0 + x_off_lo) * 4ul);
-            ROVec4Buf xrh = ROVec4Buf(x_base + uint64_t(k0 + x_off_hi) * 4ul);
-            vec4 xl0 = xrl.v[0], xl1 = xrl.v[1];
-            vec4 xh0 = xrh.v[0], xh1 = xrh.v[1];
-            float sx_lo = dot(xl0 + xl1, vec4(1.0));
-            float sx_hi = dot(xh0 + xh1, vec4(1.0));
+    for (uint k_blk = blk_id; k_blk < n_blocks; k_blk += 4u) {
+        uint k0 = k_blk << 8u;
+        ROVec4Buf xrl = ROVec4Buf(x_base + uint64_t(k0 + x_off_lo) * 4ul);
+        ROVec4Buf xrh = ROVec4Buf(x_base + uint64_t(k0 + x_off_hi) * 4ul);
+        vec4 xl0 = xrl.v[0], xl1 = xrl.v[1];
+        vec4 xh0 = xrh.v[0], xh1 = xrh.v[1];
+        float sx_lo = dot(xl0 + xl1, vec4(1.0));
+        float sx_hi = dot(xh0 + xh1, vec4(1.0));
 
-            for (uint r = 0u; r < 4u; r++) {
 #if defined(FMT_Q4_K)
-                uint64_t b = pc.ptr[0] + uint64_t(row0 + r) * uint64_t(row_bytes) + uint64_t(k_blk) * 144ul;
-                uvec4 hdr = ROUVec4Buf(b).v[0];
-                uint q0 = ROU32Buf(b + qs_lane_off).v[0];
-                uint q1 = ROU32Buf(b + qs_lane_off + 4ul).v[0];
-                vec2 dm = unpackHalf2x16(hdr.x);
-                uint ls_lo, lm_lo, ls_hi, lm_hi;
-                q4k_scale_min(hdr.y, hdr.z, hdr.w, j_lo, ls_lo, lm_lo);
-                q4k_scale_min(hdr.y, hdr.z, hdr.w, j_hi, ls_hi, lm_hi);
-                float sq_lo = dot(xl0, u32_to_u8_vec4(q0 & 0x0F0F0F0Fu))
-                            + dot(xl1, u32_to_u8_vec4(q1 & 0x0F0F0F0Fu));
-                float sq_hi = dot(xh0, u32_to_u8_vec4((q0 >> 4u) & 0x0F0F0F0Fu))
-                            + dot(xh1, u32_to_u8_vec4((q1 >> 4u) & 0x0F0F0F0Fu));
-                float v = fma(dm.x * float(ls_lo), sq_lo, -dm.y * float(lm_lo) * sx_lo)
-                        + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
-#else
-                uint64_t b = pc.ptr[0] + uint64_t(row0 + r) * uint64_t(row_bytes) + uint64_t(k_blk) * 210ul;
-                uint ql0 = ROU32A2(b + ql_lane_off).v[0];
-                uint ql1 = ROU32A2(b + ql_lane_off + 4ul).v[0];
-                uint qh0 = ROU32A2(b + qh_lane_off).v[0];
-                uint qh1 = ROU32A2(b + qh_lane_off + 4ul).v[0];
-                float d_base = load_f16(b + 208ul);
-                float sc_lo = d_base * float(load_i8(b + sc_lo_off));
-                float sc_hi = d_base * float(load_i8(b + sc_hi_off));
-                float sq_lo = dot(xl0, u32_to_u8_vec4((ql0 & 0x0F0F0F0Fu) | (((qh0 >> hsh_lo) & 0x03030303u) << 4u)))
-                            + dot(xl1, u32_to_u8_vec4((ql1 & 0x0F0F0F0Fu) | (((qh1 >> hsh_lo) & 0x03030303u) << 4u)));
-                float sq_hi = dot(xh0, u32_to_u8_vec4(((ql0 >> 4u) & 0x0F0F0F0Fu) | (((qh0 >> hsh_hi) & 0x03030303u) << 4u)))
-                            + dot(xh1, u32_to_u8_vec4(((ql1 >> 4u) & 0x0F0F0F0Fu) | (((qh1 >> hsh_hi) & 0x03030303u) << 4u)));
-                float v = fma(sc_lo, fma(-32.0, sx_lo, sq_lo), sc_hi * fma(-32.0, sx_hi, sq_hi));
-#endif
-                if (r == 0u) acc0 += v;
-                else if (r == 1u) acc1 += v;
-                else if (r == 2u) acc2 += v;
-                else acc3 += v;
+        uint64_t b0 = w0_base + uint64_t(k_blk) * 144ul;
+        uint64_t b1 = w1_base + uint64_t(k_blk) * 144ul;
+        // Issue both rows' uvec2 qs loads and headers back-to-back before unpacking.
+        uvec2 qa = ROUVec2Buf(b0 + qs_lane_off).v[0];
+        uvec2 qb = ROUVec2Buf(b1 + qs_lane_off).v[0];
+        uvec4 h0, h1;
+        if (gl_SubgroupSize >= 16u) {
+            if (sub16 == 0u) {
+                h0 = ROUVec4Buf(b0).v[0];
+                h1 = ROUVec4Buf(b1).v[0];
             }
+            uint leader = gl_SubgroupInvocationID & ~15u;
+            h0 = uvec4(subgroupShuffle(h0.x, leader), subgroupShuffle(h0.y, leader),
+                       subgroupShuffle(h0.z, leader), subgroupShuffle(h0.w, leader));
+            h1 = uvec4(subgroupShuffle(h1.x, leader), subgroupShuffle(h1.y, leader),
+                       subgroupShuffle(h1.z, leader), subgroupShuffle(h1.w, leader));
+        } else {
+            h0 = ROUVec4Buf(b0).v[0];
+            h1 = ROUVec4Buf(b1).v[0];
         }
 
-        if (gl_SubgroupSize == 64u) {
-            float s0 = subgroupAdd(acc0);
-            float s1 = subgroupAdd(acc1);
-            float s2 = subgroupAdd(acc2);
-            float s3 = subgroupAdd(acc3);
-            if (lane == 0u) {
-                Vec4Buf(y_base + uint64_t(row0) * 4ul).v[0] = vec4(s0, s1, s2, s3);
+        // Row 0
+        {
+            vec2 dm = unpackHalf2x16(h0.x);
+            uint ls_lo, lm_lo, ls_hi, lm_hi;
+            q4k_scale_min(h0.y, h0.z, h0.w, j_lo, ls_lo, lm_lo);
+            q4k_scale_min(h0.y, h0.z, h0.w, j_hi, ls_hi, lm_hi);
+            float sq_lo = dot(xl0, u32_to_u8_vec4(qa.x & 0x0F0F0F0Fu))
+                        + dot(xl1, u32_to_u8_vec4(qa.y & 0x0F0F0F0Fu));
+            float sq_hi = dot(xh0, u32_to_u8_vec4((qa.x >> 4u) & 0x0F0F0F0Fu))
+                        + dot(xh1, u32_to_u8_vec4((qa.y >> 4u) & 0x0F0F0F0Fu));
+            acc0 += fma(dm.x * float(ls_lo), sq_lo, -dm.y * float(lm_lo) * sx_lo)
+                  + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
+        }
+        // Row 1
+        {
+            vec2 dm = unpackHalf2x16(h1.x);
+            uint ls_lo, lm_lo, ls_hi, lm_hi;
+            q4k_scale_min(h1.y, h1.z, h1.w, j_lo, ls_lo, lm_lo);
+            q4k_scale_min(h1.y, h1.z, h1.w, j_hi, ls_hi, lm_hi);
+            float sq_lo = dot(xl0, u32_to_u8_vec4(qb.x & 0x0F0F0F0Fu))
+                        + dot(xl1, u32_to_u8_vec4(qb.y & 0x0F0F0F0Fu));
+            float sq_hi = dot(xh0, u32_to_u8_vec4((qb.x >> 4u) & 0x0F0F0F0Fu))
+                        + dot(xh1, u32_to_u8_vec4((qb.y >> 4u) & 0x0F0F0F0Fu));
+            acc1 += fma(dm.x * float(ls_lo), sq_lo, -dm.y * float(lm_lo) * sx_lo)
+                  + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
+        }
+#else
+        uint64_t b0 = w0_base + uint64_t(k_blk) * 210ul;
+        uint64_t b1 = w1_base + uint64_t(k_blk) * 210ul;
+        // Issue both rows' ql/qh/d loads back-to-back.
+        uint ql0a = ROU32A2(b0 + ql_lane_off).v[0], ql1a = ROU32A2(b0 + ql_lane_off + 4ul).v[0];
+        uint qh0a = ROU32A2(b0 + qh_lane_off).v[0], qh1a = ROU32A2(b0 + qh_lane_off + 4ul).v[0];
+        uint ql0b = ROU32A2(b1 + ql_lane_off).v[0], ql1b = ROU32A2(b1 + ql_lane_off + 4ul).v[0];
+        uint qh0b = ROU32A2(b1 + qh_lane_off).v[0], qh1b = ROU32A2(b1 + qh_lane_off + 4ul).v[0];
+        float d0, d1;
+        if (gl_SubgroupSize >= 16u) {
+            if (sub16 == 0u) {
+                d0 = load_f16(b0 + 208ul);
+                d1 = load_f16(b1 + 208ul);
             }
+            uint leader = gl_SubgroupInvocationID & ~15u;
+            d0 = subgroupShuffle(d0, leader);
+            d1 = subgroupShuffle(d1, leader);
         } else {
-            uint sg_per_half = 64u / gl_SubgroupSize;
-            uint sg_in_half = lane / gl_SubgroupSize;
-            float s0 = subgroupAdd(acc0);
-            float s1 = subgroupAdd(acc1);
-            float s2 = subgroupAdd(acc2);
-            float s3 = subgroupAdd(acc3);
-            if (subgroupElect()) {
-                uint base = (half_id * sg_per_half + sg_in_half) * 4u;
-                red[base + 0u] = s0;
-                red[base + 1u] = s1;
-                red[base + 2u] = s2;
-                red[base + 3u] = s3;
-            }
-            barrier();
-            if (lane < 4u) {
-                float tot = 0.0;
-                uint hbase = half_id * sg_per_half * 4u + lane;
-                for (uint i = 0u; i < sg_per_half; i++) tot += red[hbase + i * 4u];
-                F32Buf(y_base + uint64_t(row0 + lane) * 4ul).v[0] = tot;
-            }
-            barrier();
+            d0 = load_f16(b0 + 208ul);
+            d1 = load_f16(b1 + 208ul);
+        }
+        // Row 0
+        {
+            float sc_lo = d0 * float(load_i8(b0 + sc_lo_off));
+            float sc_hi = d0 * float(load_i8(b0 + sc_hi_off));
+            float sq_lo = dot(xl0, u32_to_u8_vec4((ql0a & 0x0F0F0F0Fu) | (((qh0a >> hsh_lo) & 0x03030303u) << 4u)))
+                        + dot(xl1, u32_to_u8_vec4((ql1a & 0x0F0F0F0Fu) | (((qh1a >> hsh_lo) & 0x03030303u) << 4u)));
+            float sq_hi = dot(xh0, u32_to_u8_vec4(((ql0a >> 4u) & 0x0F0F0F0Fu) | (((qh0a >> hsh_hi) & 0x03030303u) << 4u)))
+                        + dot(xh1, u32_to_u8_vec4(((ql1a >> 4u) & 0x0F0F0F0Fu) | (((qh1a >> hsh_hi) & 0x03030303u) << 4u)));
+            acc0 += fma(sc_lo, fma(-32.0, sx_lo, sq_lo), sc_hi * fma(-32.0, sx_hi, sq_hi));
+        }
+        // Row 1
+        {
+            float sc_lo = d1 * float(load_i8(b1 + sc_lo_off));
+            float sc_hi = d1 * float(load_i8(b1 + sc_hi_off));
+            float sq_lo = dot(xl0, u32_to_u8_vec4((ql0b & 0x0F0F0F0Fu) | (((qh0b >> hsh_lo) & 0x03030303u) << 4u)))
+                        + dot(xl1, u32_to_u8_vec4((ql1b & 0x0F0F0F0Fu) | (((qh1b >> hsh_lo) & 0x03030303u) << 4u)));
+            float sq_hi = dot(xh0, u32_to_u8_vec4(((ql0b >> 4u) & 0x0F0F0F0Fu) | (((qh0b >> hsh_hi) & 0x03030303u) << 4u)))
+                        + dot(xh1, u32_to_u8_vec4(((ql1b >> 4u) & 0x0F0F0F0Fu) | (((qh1b >> hsh_hi) & 0x03030303u) << 4u)));
+            acc1 += fma(sc_lo, fma(-32.0, sx_lo, sq_lo), sc_hi * fma(-32.0, sx_hi, sq_hi));
+        }
+#endif
+    }
+
+    if (gl_SubgroupSize == 64u) {
+        float s0 = subgroupAdd(acc0);
+        float s1 = subgroupAdd(acc1);
+        if (lane == 0u) {
+            Vec2Buf(y_base + uint64_t(row0) * 4ul).v[0] = vec2(s0, s1);
+        }
+    } else {
+        uint sg_per_half = 64u / gl_SubgroupSize;
+        uint sg_in_half = lane / gl_SubgroupSize;
+        float s0 = subgroupAdd(acc0);
+        float s1 = subgroupAdd(acc1);
+        if (subgroupElect()) {
+            uint base = (half_id * sg_per_half + sg_in_half) * 2u;
+            red[base + 0u] = s0;
+            red[base + 1u] = s1;
+        }
+        barrier();
+        if (lane < 2u) {
+            float tot = 0.0;
+            uint hbase = half_id * sg_per_half * 2u + lane;
+            for (uint i = 0u; i < sg_per_half; i++) tot += red[hbase + i * 2u];
+            F32Buf(y_base + uint64_t(row0 + lane) * 4ul).v[0] = tot;
         }
     }
     return;
@@ -213,15 +259,15 @@ void main() {
     for (uint k0 = 0u; k0 < n_in; k0 += 256u) {
 #if defined(FMT_Q4_K)
         uint64_t b = w_row + uint64_t(k0 / 256u) * 144ul;
-        uvec4 qv = UVec4Buf(b + 16ul + uint64_t(sub) * 16ul).v[0];
+        uvec4 qv = ROUVec4Buf(b + 16ul + uint64_t(sub) * 16ul).v[0];
         uvec4 hdr;
         if (gl_SubgroupSize >= 8u) {
-            if (sub == 0u) hdr = UVec4Buf(b).v[0];
+            if (sub == 0u) hdr = ROUVec4Buf(b).v[0];
             uint leader = gl_SubgroupInvocationID & ~7u;
             hdr = uvec4(subgroupShuffle(hdr.x, leader), subgroupShuffle(hdr.y, leader),
                         subgroupShuffle(hdr.z, leader), subgroupShuffle(hdr.w, leader));
         } else {
-            hdr = UVec4Buf(b).v[0];
+            hdr = ROUVec4Buf(b).v[0];
         }
         uint pair = sub >> 1u;
         uint off16 = 16u * (sub & 1u);
@@ -247,8 +293,8 @@ void main() {
         vec4 qh3 = u32_to_u8_vec4((qv.w >> 4u) & 0x0F0F0F0Fu);
         for (uint m = 0u; m < M_ROWS; m++) {
             uint64_t rbase = x_base + uint64_t(m) * uint64_t(n_in) * 4ul;
-            Vec4Buf xrl = Vec4Buf(rbase + uint64_t(x_lo) * 4ul);
-            Vec4Buf xrh = Vec4Buf(rbase + uint64_t(x_hi) * 4ul);
+            ROVec4Buf xrl = ROVec4Buf(rbase + uint64_t(x_lo) * 4ul);
+            ROVec4Buf xrh = ROVec4Buf(rbase + uint64_t(x_hi) * 4ul);
             vec4 xl0 = xrl.v[0], xl1 = xrl.v[1], xl2 = xrl.v[2], xl3 = xrl.v[3];
             vec4 xh0 = xrh.v[0], xh1 = xrh.v[1], xh2 = xrh.v[2], xh3 = xrh.v[3];
             float sq_lo = dot(xl0, ql0) + dot(xl1, ql1) + dot(xl2, ql2) + dot(xl3, ql3);
@@ -270,10 +316,10 @@ void main() {
         uint hsh_hi = 2u * s_hi;
         uint64_t ql_b = b + uint64_t(16u * sub);
         uint64_t qh_b = b + 128ul + uint64_t(32u * h + off16);
-        uint ql0 = U32A2(ql_b + 0ul).v[0], ql1 = U32A2(ql_b + 4ul).v[0];
-        uint ql2 = U32A2(ql_b + 8ul).v[0], ql3 = U32A2(ql_b + 12ul).v[0];
-        uint qh0 = U32A2(qh_b + 0ul).v[0], qh1 = U32A2(qh_b + 4ul).v[0];
-        uint qh2 = U32A2(qh_b + 8ul).v[0], qh3 = U32A2(qh_b + 12ul).v[0];
+        uint ql0 = ROU32A2(ql_b + 0ul).v[0], ql1 = ROU32A2(ql_b + 4ul).v[0];
+        uint ql2 = ROU32A2(ql_b + 8ul).v[0], ql3 = ROU32A2(ql_b + 12ul).v[0];
+        uint qh0 = ROU32A2(qh_b + 0ul).v[0], qh1 = ROU32A2(qh_b + 4ul).v[0];
+        uint qh2 = ROU32A2(qh_b + 8ul).v[0], qh3 = ROU32A2(qh_b + 12ul).v[0];
         float d_base = load_f16(b + 208ul);
         float sc_lo = d_base * float(load_i8(b + 192ul + uint64_t(8u * h + 2u * s_lo + half16)));
         float sc_hi = d_base * float(load_i8(b + 192ul + uint64_t(8u * h + 2u * s_hi + half16)));
@@ -289,8 +335,8 @@ void main() {
         uint x_hi = k0 + 128u * h + 32u * s_hi + off16;
         for (uint m = 0u; m < M_ROWS; m++) {
             uint64_t rbase = x_base + uint64_t(m) * uint64_t(n_in) * 4ul;
-            Vec4Buf xrl = Vec4Buf(rbase + uint64_t(x_lo) * 4ul);
-            Vec4Buf xrh = Vec4Buf(rbase + uint64_t(x_hi) * 4ul);
+            ROVec4Buf xrl = ROVec4Buf(rbase + uint64_t(x_lo) * 4ul);
+            ROVec4Buf xrh = ROVec4Buf(rbase + uint64_t(x_hi) * 4ul);
             vec4 xl0 = xrl.v[0], xl1 = xrl.v[1], xl2 = xrl.v[2], xl3 = xrl.v[3];
             vec4 xh0 = xrh.v[0], xh1 = xrh.v[1], xh2 = xrh.v[2], xh3 = xrh.v[3];
             float sq_lo = dot(xl0, wl0) + dot(xl1, wl1) + dot(xl2, wl2) + dot(xl3, wl3);
@@ -307,13 +353,13 @@ void main() {
         float sq[M_ROWS];
         for (uint m = 0u; m < M_ROWS; m++) sq[m] = 0.0;
         for (uint part = 0u; part < 4u; part++) {
-            uint q0 = U32A2(b + 2ul + uint64_t(8u * part)).v[0];
-            uint q1 = U32A2(b + 6ul + uint64_t(8u * part)).v[0];
+            uint q0 = ROU32A2(b + 2ul + uint64_t(8u * part)).v[0];
+            uint q1 = ROU32A2(b + 6ul + uint64_t(8u * part)).v[0];
             vec4 w0 = u32_to_i8_vec4(q0);
             vec4 w1 = u32_to_i8_vec4(q1);
             uint xk = k + 8u * part;
             for (uint m = 0u; m < M_ROWS; m++) {
-                Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
+                ROVec4Buf xr = ROVec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
                 sq[m] += dot(xr.v[0], w0) + dot(xr.v[1], w1);
             }
         }
@@ -322,14 +368,14 @@ void main() {
         uint k = k0 + sub * 32u;
         uint64_t b = w_row + uint64_t(k / 32u) * 18ul;
         float d = load_f16(b);
-        uint u0 = U32A2(b + 2ul).v[0], u1 = U32A2(b + 6ul).v[0];
-        uint u2 = U32A2(b + 10ul).v[0], u3 = U32A2(b + 14ul).v[0];
+        uint u0 = ROU32A2(b + 2ul).v[0], u1 = ROU32A2(b + 6ul).v[0];
+        uint u2 = ROU32A2(b + 10ul).v[0], u3 = ROU32A2(b + 14ul).v[0];
         vec4 ql0 = u32_to_u8_vec4(u0 & 0x0F0F0F0Fu), ql1 = u32_to_u8_vec4(u1 & 0x0F0F0F0Fu);
         vec4 ql2 = u32_to_u8_vec4(u2 & 0x0F0F0F0Fu), ql3 = u32_to_u8_vec4(u3 & 0x0F0F0F0Fu);
         vec4 qh0 = u32_to_u8_vec4((u0 >> 4u) & 0x0F0F0F0Fu), qh1 = u32_to_u8_vec4((u1 >> 4u) & 0x0F0F0F0Fu);
         vec4 qh2 = u32_to_u8_vec4((u2 >> 4u) & 0x0F0F0F0Fu), qh3 = u32_to_u8_vec4((u3 >> 4u) & 0x0F0F0F0Fu);
         for (uint m = 0u; m < M_ROWS; m++) {
-            Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(k)) * 4ul);
+            ROVec4Buf xr = ROVec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(k)) * 4ul);
             vec4 x0 = xr.v[0], x1 = xr.v[1], x2 = xr.v[2], x3 = xr.v[3];
             vec4 x4 = xr.v[4], x5 = xr.v[5], x6 = xr.v[6], x7 = xr.v[7];
             float sq = dot(x0, ql0) + dot(x1, ql1) + dot(x2, ql2) + dot(x3, ql3)
@@ -340,15 +386,15 @@ void main() {
 #elif defined(FMT_Q4_1)
         uint k = k0 + sub * 32u;
         uint64_t b = w_row + uint64_t(k / 32u) * 20ul;
-        vec2 dm = unpackHalf2x16(U32Buf(b).v[0]);
-        uint u0 = U32Buf(b + 4ul).v[0], u1 = U32Buf(b + 8ul).v[0];
-        uint u2 = U32Buf(b + 12ul).v[0], u3 = U32Buf(b + 16ul).v[0];
+        vec2 dm = unpackHalf2x16(ROU32Buf(b).v[0]);
+        uint u0 = ROU32Buf(b + 4ul).v[0], u1 = ROU32Buf(b + 8ul).v[0];
+        uint u2 = ROU32Buf(b + 12ul).v[0], u3 = ROU32Buf(b + 16ul).v[0];
         vec4 ql0 = u32_to_u8_vec4(u0 & 0x0F0F0F0Fu), ql1 = u32_to_u8_vec4(u1 & 0x0F0F0F0Fu);
         vec4 ql2 = u32_to_u8_vec4(u2 & 0x0F0F0F0Fu), ql3 = u32_to_u8_vec4(u3 & 0x0F0F0F0Fu);
         vec4 qh0 = u32_to_u8_vec4((u0 >> 4u) & 0x0F0F0F0Fu), qh1 = u32_to_u8_vec4((u1 >> 4u) & 0x0F0F0F0Fu);
         vec4 qh2 = u32_to_u8_vec4((u2 >> 4u) & 0x0F0F0F0Fu), qh3 = u32_to_u8_vec4((u3 >> 4u) & 0x0F0F0F0Fu);
         for (uint m = 0u; m < M_ROWS; m++) {
-            Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(k)) * 4ul);
+            ROVec4Buf xr = ROVec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(k)) * 4ul);
             vec4 x0 = xr.v[0], x1 = xr.v[1], x2 = xr.v[2], x3 = xr.v[3];
             vec4 x4 = xr.v[4], x5 = xr.v[5], x6 = xr.v[6], x7 = xr.v[7];
             float sq = dot(x0, ql0) + dot(x1, ql1) + dot(x2, ql2) + dot(x3, ql3)
@@ -365,7 +411,7 @@ void main() {
             vec4 w1 = vec4(w[4], w[5], w[6], w[7]);
             uint xk = k + 8u * part;
             for (uint m = 0u; m < M_ROWS; m++) {
-                Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
+                ROVec4Buf xr = ROVec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
                 acc[m] += dot(xr.v[0], w0) + dot(xr.v[1], w1);
             }
         }
@@ -392,14 +438,20 @@ void main() {
     for (uint k = k_start; k < n_in; k += k_stride) {
 #if defined(FMT_Q8_0)
         uint64_t b = w_row + uint64_t(k / 32u) * 34ul;
-        float d = load_f16(b);
-        uint q0 = U32A2(b + 2ul + uint64_t(8u * part)).v[0];
-        uint q1 = U32A2(b + 6ul + uint64_t(8u * part)).v[0];
+        float d;
+        if (gl_SubgroupSize >= 4u) {
+            if (part == 0u) d = load_f16(b);
+            d = subgroupShuffle(d, gl_SubgroupInvocationID & ~3u);
+        } else {
+            d = load_f16(b);
+        }
+        uint q0 = ROU32A2(b + 2ul + uint64_t(8u * part)).v[0];
+        uint q1 = ROU32A2(b + 6ul + uint64_t(8u * part)).v[0];
         vec4 w0 = u32_to_i8_vec4(q0);
         vec4 w1 = u32_to_i8_vec4(q1);
         uint xk = k + 8u * part;
         for (uint m = 0u; m < M_ROWS; m++) {
-            Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
+            ROVec4Buf xr = ROVec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
             acc[m] = fma(d, dot(xr.v[0], w0) + dot(xr.v[1], w1), acc[m]);
         }
 #else
@@ -409,7 +461,7 @@ void main() {
         vec4 w0 = vec4(w[0], w[1], w[2], w[3]);
         vec4 w1 = vec4(w[4], w[5], w[6], w[7]);
         for (uint m = 0u; m < M_ROWS; m++) {
-            Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
+            ROVec4Buf xr = ROVec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
             acc[m] += dot(xr.v[0], w0) + dot(xr.v[1], w1);
         }
 #endif
@@ -418,6 +470,20 @@ void main() {
     if (S_PER_COL == 16u && gl_SubgroupSize >= 16u) {
         for (uint m = 0u; m < M_ROWS; m++) {
             float s = acc[m];
+            s += subgroupShuffleXor(s, 8u);
+            s += subgroupShuffleXor(s, 4u);
+            s += subgroupShuffleXor(s, 2u);
+            s += subgroupShuffleXor(s, 1u);
+            if (sub == 0u) {
+                F32Buf(y_base + (uint64_t(m) * uint64_t(n_out) + uint64_t(col)) * 4ul).v[0] = s;
+            }
+        }
+        return;
+    }
+    if (S_PER_COL == 32u && gl_SubgroupSize >= 32u) {
+        for (uint m = 0u; m < M_ROWS; m++) {
+            float s = acc[m];
+            s += subgroupShuffleXor(s, 16u);
             s += subgroupShuffleXor(s, 8u);
             s += subgroupShuffleXor(s, 4u);
             s += subgroupShuffleXor(s, 2u);

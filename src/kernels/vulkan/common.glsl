@@ -29,6 +29,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Buf    { 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer UVec4Buf  { uvec4    v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer ROU32A2   { uint  v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROU32Buf  { uint  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROUVec2Buf{ uvec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROUVec4Buf{ uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer ROVec4Buf{ vec4  v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf    { float    v[]; };

@@ -43,7 +43,7 @@ for spec in \
     "bf16 FMT_BF16 256"
 do
     read -r fname fdef r8t <<< "$spec"
-    compile_one "mul_mm_dec_${fname}_r1"  matmul_dec.comp "-D${fdef}" -DM_ROWS=1  -DOUT_TILE=16 -DTHREADS=128
+    compile_one "mul_mm_dec_${fname}_r1"  matmul_dec.comp "-D${fdef}" -DM_ROWS=1  -DOUT_TILE=4  -DTHREADS=128
     compile_one "mul_mm_dec_${fname}_r8"  matmul_dec.comp "-D${fdef}" -DM_ROWS=8  -DOUT_TILE=16 "-DTHREADS=${r8t}"
     compile_one "mul_mm_dec_${fname}_r16" matmul_dec.comp "-D${fdef}" -DM_ROWS=16 -DOUT_TILE=32 -DTHREADS=256
     compile_one "mul_mm_pre_${fname}"     matmul_pre.comp "-D${fdef}"
