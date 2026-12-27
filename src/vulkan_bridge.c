@@ -600,6 +600,8 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
 
     *out_dev = bc_handle(d);
     *out_queue = bc_handle(q);
+    fprintf(stderr, "llama-blood-vk: %s (wave%u, ext_mem_host=%d)\n",
+            p2.properties.deviceName, d->subgroup_size, d->has_ext_mem_host ? 1 : 0);
     return 0;
 }
 
@@ -646,6 +648,14 @@ static int32_t bc_alloc_buf(bc_dev *d, uint64_t len, VkMemoryPropertyFlags req, 
     };
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkResult r = d->AllocateMemory(d->dev, &mai, NULL, &mem);
+    if (r != VK_SUCCESS && pref != 0) {
+        int32_t mt_fb = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits, req, 0);
+        if (mt_fb >= 0 && mt_fb != mt) {
+            mt = mt_fb;
+            mai.memoryTypeIndex = (uint32_t)mt;
+            r = d->AllocateMemory(d->dev, &mai, NULL, &mem);
+        }
+    }
     if (r != VK_SUCCESS) {
         d->DestroyBuffer(d->dev, buf, NULL);
         return bc_fail_vk(r, "vkAllocateMemory");
@@ -808,6 +818,7 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
     const char *no_zero_copy = getenv("LLAMA_BLOOD_VK_NO_ZERO_COPY");
     if ((!no_zero_copy || strcmp(no_zero_copy, "1") != 0) &&
         bc_try_import_host_map(d, m, map_len, (uint64_t)st.st_size, &b) == 0) {
+        fprintf(stderr, "llama-blood-vk: mapped %.1f MiB (zero-copy)\n", (double)st.st_size / 1048576.0);
         *out_buf = bc_handle(b);
         *out_file_len = (uint64_t)st.st_size;
         return 0;
@@ -828,6 +839,7 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
         bc_release(bc_handle(b));
         return bc_fail("mapped buffer could not be host-mapped");
     }
+    fprintf(stderr, "llama-blood-vk: mapped %.1f MiB (copied)\n", (double)st.st_size / 1048576.0);
     *out_buf = bc_handle(b);
     *out_file_len = (uint64_t)st.st_size;
     return 0;
@@ -1089,7 +1101,8 @@ int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
         return bc_fail_vk(r, "vkCreateFence");
     }
 
-    if (d->timestamp_period > 0.0f && d->timestamp_valid_bits > 0) {
+    const char *want_ts = getenv("LLAMA_BLOOD_VK_TIMESTAMPS");
+    if (want_ts && strcmp(want_ts, "1") == 0 && d->timestamp_period > 0.0f && d->timestamp_valid_bits > 0) {
         VkQueryPoolCreateInfo qpci = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP,

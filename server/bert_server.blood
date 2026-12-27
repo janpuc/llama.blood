@@ -18,11 +18,12 @@ pub struct BertEngine {
     pub tokens: u64
 }
 
-pub fn BertEngine.open(path: str, ctx: u32, alias: str) -> BertEngine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+pub fn BertEngine.open(path: str, ctx: u32, ubatch: u32, alias: str) -> BertEngine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     let g = bcpp.Gpu.open()?
     let m = bcpp.BertModel.open(g, path)?
     let tok = bcpp.UnigramTokenizer.from_head(m.head)?
     let max_toks = if ctx > 0 && ctx <= m.config.context_length { ctx } else { m.config.context_length }
+    if ubatch > 0 && ubatch < max_toks { max_toks = ubatch }
     let gr = bcpp.BertGraph.open(g, move m, max_toks)?
     let name = if !alias.is_empty() { alias.clone() } else { model_name(path) }
     BertEngine { model_name: name, tok: move tok, gr: move gr, requests: 0, tokens: 0 }

@@ -6,7 +6,8 @@
 // Compiled per (FMT, M, OUT_TILE, THREADS) via tools/build_vulkan.sh.
 // Matches enc_matmul.blood grid/block geometry and decodes each quantized weight ONCE
 // across all M rows (1, 8, or 16) so shared-prefix batches read DDR4 weights 1x.
-// Subgroup-size agnostic: runs natively on both AMD Vega 11 (wave64) and wave32 GPUs.
+// Block-level 32-weight factored dot products eliminate repeated header loads and
+// per-weight scale multiplies; S_PER_COL == 8 reduces in registers via subgroupShuffleXor.
 
 #ifndef M_ROWS
 #define M_ROWS 1
@@ -22,8 +23,7 @@ const uint S_PER_COL = THREADS / OUT_TILE; // 8 for r1/r16, 16 or 32 for r8
 
 layout(local_size_x = THREADS, local_size_y = 1, local_size_z = 1) in;
 
-// Reduction scratchpad: [OUT_TILE][S_PER_COL][M_ROWS] floats.
-// Max size: 16*32*8*4 = 16 KB (r8/512) or 32*8*16*4 = 16 KB (r16/256), well inside Vega's 64 KB LDS.
+// Reduction scratchpad (used for S_PER_COL > 8 or small-subgroup fallback).
 shared float red[OUT_TILE * S_PER_COL * M_ROWS];
 
 void decode8_fmt(uint64_t row, uint k, uint part, out float w[8]) {
@@ -44,6 +44,16 @@ void decode8_fmt(uint64_t row, uint k, uint part, out float w[8]) {
 #endif
 }
 
+vec4 u32_to_u8_vec4(uint u) {
+    return vec4(float(u & 255u), float((u >> 8u) & 255u), float((u >> 16u) & 255u), float((u >> 24u) & 255u));
+}
+
+vec4 u32_to_i8_vec4(uint u) {
+    int s = int(u);
+    return vec4(float(bitfieldExtract(s, 0, 8)), float(bitfieldExtract(s, 8, 8)),
+                float(bitfieldExtract(s, 16, 8)), float(bitfieldExtract(s, 24, 8)));
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint col_local = tid / S_PER_COL;
@@ -62,8 +72,159 @@ void main() {
     for (uint m = 0u; m < M_ROWS; m++) acc[m] = 0.0;
 
 #if S_PER_COL == 8
-    // 8 threads per output column: each thread processes a 32-weight block per 256-weight stride.
+    // 8 threads per output column: each thread processes a full 32-weight block per 256-weight stride,
+    // reading block scales/headers once and factoring d/m outside the inner dot product.
     for (uint k = sub * 32u; k < n_in; k += 256u) {
+#if defined(FMT_Q4_K)
+        uint64_t b = w_row + uint64_t(k / 256u) * 144ul;
+        uint j = sub;
+        uint shift = 4u * (j & 1u);
+        uint sc0 = U32Buf(b + 4ul).v[0];
+        uint sc1 = U32Buf(b + 8ul).v[0];
+        uint sc2 = U32Buf(b + 12ul).v[0];
+        uint ls, lm;
+        if (j < 4u) {
+            ls = (sc0 >> (8u * j)) & 63u;
+            lm = (sc1 >> (8u * j)) & 63u;
+        } else {
+            uint j2 = j - 4u;
+            uint b0 = (sc0 >> (8u * j2)) & 0xFFu;
+            uint b1 = (sc1 >> (8u * j2)) & 0xFFu;
+            uint b2 = (sc2 >> (8u * j2)) & 0xFFu;
+            ls = (b2 & 15u) | ((b0 >> 6u) << 4u);
+            lm = (b2 >> 4u) | ((b1 >> 6u) << 4u);
+        }
+        vec2 dm = unpackHalf2x16(U32Buf(b).v[0]);
+        float d = dm.x * float(ls);
+        float mn = dm.y * float(lm);
+        uint64_t qb = b + 16ul + uint64_t(32u * (j >> 1u));
+        float sq[M_ROWS];
+        float sx[M_ROWS];
+        for (uint m = 0u; m < M_ROWS; m++) { sq[m] = 0.0; sx[m] = 0.0; }
+        for (uint part = 0u; part < 4u; part++) {
+            uint c0 = (U32Buf(qb + uint64_t(8u * part)).v[0] >> shift) & 0x0F0F0F0Fu;
+            uint c1 = (U32Buf(qb + uint64_t(8u * part + 4u)).v[0] >> shift) & 0x0F0F0F0Fu;
+            vec4 q0 = u32_to_u8_vec4(c0);
+            vec4 q1 = u32_to_u8_vec4(c1);
+            uint xk = k + 8u * part;
+            for (uint m = 0u; m < M_ROWS; m++) {
+                Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
+                vec4 x0 = xr.v[0];
+                vec4 x1 = xr.v[1];
+                sq[m] += dot(x0, q0) + dot(x1, q1);
+                sx[m] += dot(x0 + x1, vec4(1.0));
+            }
+        }
+        for (uint m = 0u; m < M_ROWS; m++) {
+            acc[m] = fma(d, sq[m], fma(-mn, sx[m], acc[m]));
+        }
+#elif defined(FMT_Q8_0)
+        uint64_t b = w_row + uint64_t(k / 32u) * 34ul;
+        float d = load_f16(b);
+        float sq[M_ROWS];
+        for (uint m = 0u; m < M_ROWS; m++) sq[m] = 0.0;
+        for (uint part = 0u; part < 4u; part++) {
+            uint q0 = U32A2(b + 2ul + uint64_t(8u * part)).v[0];
+            uint q1 = U32A2(b + 6ul + uint64_t(8u * part)).v[0];
+            vec4 w0 = u32_to_i8_vec4(q0);
+            vec4 w1 = u32_to_i8_vec4(q1);
+            uint xk = k + 8u * part;
+            for (uint m = 0u; m < M_ROWS; m++) {
+                Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
+                sq[m] += dot(xr.v[0], w0) + dot(xr.v[1], w1);
+            }
+        }
+        for (uint m = 0u; m < M_ROWS; m++) {
+            acc[m] = fma(d, sq[m], acc[m]);
+        }
+#elif defined(FMT_Q4_0)
+        uint64_t b = w_row + uint64_t(k / 32u) * 18ul;
+        float d = load_f16(b);
+        uint u0 = U32A2(b + 2ul).v[0];
+        uint u1 = U32A2(b + 6ul).v[0];
+        uint u2 = U32A2(b + 10ul).v[0];
+        uint u3 = U32A2(b + 14ul).v[0];
+        vec4 ql0 = u32_to_u8_vec4(u0 & 0x0F0F0F0Fu);
+        vec4 ql1 = u32_to_u8_vec4(u1 & 0x0F0F0F0Fu);
+        vec4 ql2 = u32_to_u8_vec4(u2 & 0x0F0F0F0Fu);
+        vec4 ql3 = u32_to_u8_vec4(u3 & 0x0F0F0F0Fu);
+        vec4 qh0 = u32_to_u8_vec4((u0 >> 4u) & 0x0F0F0F0Fu);
+        vec4 qh1 = u32_to_u8_vec4((u1 >> 4u) & 0x0F0F0F0Fu);
+        vec4 qh2 = u32_to_u8_vec4((u2 >> 4u) & 0x0F0F0F0Fu);
+        vec4 qh3 = u32_to_u8_vec4((u3 >> 4u) & 0x0F0F0F0Fu);
+        for (uint m = 0u; m < M_ROWS; m++) {
+            Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(k)) * 4ul);
+            vec4 x0 = xr.v[0], x1 = xr.v[1], x2 = xr.v[2], x3 = xr.v[3];
+            vec4 x4 = xr.v[4], x5 = xr.v[5], x6 = xr.v[6], x7 = xr.v[7];
+            float sq = dot(x0, ql0) + dot(x1, ql1) + dot(x2, ql2) + dot(x3, ql3)
+                     + dot(x4, qh0) + dot(x5, qh1) + dot(x6, qh2) + dot(x7, qh3);
+            float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.0));
+            acc[m] = fma(d, fma(-8.0, sx, sq), acc[m]);
+        }
+#elif defined(FMT_Q4_1)
+        uint64_t b = w_row + uint64_t(k / 32u) * 20ul;
+        vec2 dm = unpackHalf2x16(U32Buf(b).v[0]);
+        uint u0 = U32Buf(b + 4ul).v[0];
+        uint u1 = U32Buf(b + 8ul).v[0];
+        uint u2 = U32Buf(b + 12ul).v[0];
+        uint u3 = U32Buf(b + 16ul).v[0];
+        vec4 ql0 = u32_to_u8_vec4(u0 & 0x0F0F0F0Fu);
+        vec4 ql1 = u32_to_u8_vec4(u1 & 0x0F0F0F0Fu);
+        vec4 ql2 = u32_to_u8_vec4(u2 & 0x0F0F0F0Fu);
+        vec4 ql3 = u32_to_u8_vec4(u3 & 0x0F0F0F0Fu);
+        vec4 qh0 = u32_to_u8_vec4((u0 >> 4u) & 0x0F0F0F0Fu);
+        vec4 qh1 = u32_to_u8_vec4((u1 >> 4u) & 0x0F0F0F0Fu);
+        vec4 qh2 = u32_to_u8_vec4((u2 >> 4u) & 0x0F0F0F0Fu);
+        vec4 qh3 = u32_to_u8_vec4((u3 >> 4u) & 0x0F0F0F0Fu);
+        for (uint m = 0u; m < M_ROWS; m++) {
+            Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(k)) * 4ul);
+            vec4 x0 = xr.v[0], x1 = xr.v[1], x2 = xr.v[2], x3 = xr.v[3];
+            vec4 x4 = xr.v[4], x5 = xr.v[5], x6 = xr.v[6], x7 = xr.v[7];
+            float sq = dot(x0, ql0) + dot(x1, ql1) + dot(x2, ql2) + dot(x3, ql3)
+                     + dot(x4, qh0) + dot(x5, qh1) + dot(x6, qh2) + dot(x7, qh3);
+            float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.0));
+            acc[m] = fma(dm.x, sq, fma(dm.y, sx, acc[m]));
+        }
+#elif defined(FMT_Q6_K)
+        uint64_t b = w_row + uint64_t(k / 256u) * 210ul;
+        uint h = sub >> 2u;
+        uint s = sub & 3u;
+        uint lshift = 4u * (s >> 1u);
+        uint hshift = 2u * s;
+        float d_base = load_f16(b + 208ul);
+        float sc_lo = d_base * float(load_i8(b + 192ul + uint64_t(8u * h + 2u * s)));
+        float sc_hi = d_base * float(load_i8(b + 192ul + uint64_t(8u * h + 2u * s + 1u)));
+        uint64_t lo_b = b + uint64_t(64u * h + 32u * (s & 1u));
+        uint64_t hi_b = b + 128ul + uint64_t(32u * h);
+        for (uint half_i = 0u; half_i < 2u; half_i++) {
+            float sc = half_i == 0u ? sc_lo : sc_hi;
+            float sq[M_ROWS];
+            float sx[M_ROWS];
+            for (uint m = 0u; m < M_ROWS; m++) { sq[m] = 0.0; sx[m] = 0.0; }
+            for (uint p2 = 0u; p2 < 2u; p2++) {
+                uint part = half_i * 2u + p2;
+                uint l0 = U32A2(lo_b + uint64_t(8u * part)).v[0] >> lshift;
+                uint u0 = U32A2(hi_b + uint64_t(8u * part)).v[0] >> hshift;
+                uint c0 = (l0 & 0x0F0F0F0Fu) | ((u0 & 0x03030303u) << 4u);
+                uint l1 = U32A2(lo_b + uint64_t(8u * part + 4u)).v[0] >> lshift;
+                uint u1 = U32A2(hi_b + uint64_t(8u * part + 4u)).v[0] >> hshift;
+                uint c1 = (l1 & 0x0F0F0F0Fu) | ((u1 & 0x03030303u) << 4u);
+                vec4 q0 = u32_to_u8_vec4(c0);
+                vec4 q1 = u32_to_u8_vec4(c1);
+                uint xk = k + 8u * part;
+                for (uint m = 0u; m < M_ROWS; m++) {
+                    Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
+                    vec4 x0 = xr.v[0];
+                    vec4 x1 = xr.v[1];
+                    sq[m] += dot(x0, q0) + dot(x1, q1);
+                    sx[m] += dot(x0 + x1, vec4(1.0));
+                }
+            }
+            for (uint m = 0u; m < M_ROWS; m++) {
+                acc[m] = fma(sc, fma(-32.0, sx[m], sq[m]), acc[m]);
+            }
+        }
+#else
         for (uint part = 0u; part < 4u; part++) {
             float w[8];
             decode8_fmt(w_row, k, part, w);
@@ -75,6 +236,21 @@ void main() {
                 acc[m] += dot(xr.v[0], w0) + dot(xr.v[1], w1);
             }
         }
+#endif
+    }
+
+    // Register-only butterfly reduction when all 8 column lanes fit inside one subgroup (Vega wave64, RDNA/NV wave32, Lavapipe AVX2=8).
+    if (gl_SubgroupSize >= 8u) {
+        for (uint m = 0u; m < M_ROWS; m++) {
+            float s = acc[m];
+            s += subgroupShuffleXor(s, 4u);
+            s += subgroupShuffleXor(s, 2u);
+            s += subgroupShuffleXor(s, 1u);
+            if (sub == 0u) {
+                F32Buf(y_base + (uint64_t(m) * uint64_t(n_out) + uint64_t(col)) * 4ul).v[0] = s;
+            }
+        }
+        return;
     }
 #else
     // 16 or 32 threads per output column: 4 threads share a 32-weight block (8 weights each).

@@ -24,6 +24,7 @@ layout(constant_id = 4) const uint FC_CHUNK = 512u;
 layout(buffer_reference, scalar, buffer_reference_align = 1) buffer BytesBuf  { uint8_t  v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16Buf    { uint16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16Buf    { float16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U32A2     { uint     v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Buf    { uint     v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf    { float    v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Vec2Buf   { vec2     v[]; };
@@ -46,8 +47,7 @@ float load_f16(uint64_t addr) {
 }
 
 uint load_u32_unaligned(uint64_t addr) {
-    U16Buf p = U16Buf(addr);
-    return uint(p.v[0]) | (uint(p.v[1]) << 16u);
+    return U32A2(addr).v[0];
 }
 
 int load_i8(uint64_t addr) {

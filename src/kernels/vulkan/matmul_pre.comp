@@ -92,13 +92,15 @@ void main() {
         }
         barrier();
 
-        for (uint kk = 0u; kk < PRE_K; kk++) {
-            uint wbase = kk * PRE_OS + tc;
-            vec4 b = vec4(ws[wbase + 0u], ws[wbase + 1u], ws[wbase + 2u], ws[wbase + 3u]);
-            acc0 = fma(vec4(xs[(tr + 0u) * PRE_KS + kk]), b, acc0);
-            acc1 = fma(vec4(xs[(tr + 1u) * PRE_KS + kk]), b, acc1);
-            acc2 = fma(vec4(xs[(tr + 2u) * PRE_KS + kk]), b, acc2);
-            acc3 = fma(vec4(xs[(tr + 3u) * PRE_KS + kk]), b, acc3);
+        if (r0 + tr < n_rows) {
+            for (uint kk = 0u; kk < PRE_K; kk++) {
+                uint wbase = kk * PRE_OS + tc;
+                vec4 b = vec4(ws[wbase + 0u], ws[wbase + 1u], ws[wbase + 2u], ws[wbase + 3u]);
+                acc0 = fma(vec4(xs[(tr + 0u) * PRE_KS + kk]), b, acc0);
+                acc1 = fma(vec4(xs[(tr + 1u) * PRE_KS + kk]), b, acc1);
+                acc2 = fma(vec4(xs[(tr + 2u) * PRE_KS + kk]), b, acc2);
+                acc3 = fma(vec4(xs[(tr + 3u) * PRE_KS + kk]), b, acc3);
+            }
         }
         barrier();
     }

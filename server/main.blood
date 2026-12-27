@@ -10,6 +10,7 @@ priv struct Flags {
     host: str
     port: u16
     ctx: u32
+    ubatch: u32
     tail: u32
     agents: u32
     alias: str
@@ -34,7 +35,7 @@ priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError
 priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
     if args.len() == 0 { fail bcpp.GpuError { message: USAGE } }
     let f = Flags {
-        model: "", host: "127.0.0.1", port: 8080, ctx: 8192, tail: 1024, agents: 16,
+        model: "", host: "127.0.0.1", port: 8080, ctx: 8192, ubatch: 0, tail: 1024, agents: 16,
         alias: "", template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20,
         sleep_idle_s: 0, embedding: false, reranking: false, pooling: "", metrics: false,
     }
@@ -62,6 +63,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--host" => f.host = v
             "--port" => f.port = number(a, v, 0, 65535)?.to_u16()
             "--ctx" | "--ctx-size" | "-c" => f.ctx = number(a, v, 16, 1_048_576)?
+            "--ubatch-size" => f.ubatch = number(a, v, 16, 1_048_576)?
             "--tail" => f.tail = number(a, v, 64, 1_048_576)?
             "--agents" | "--parallel" | "-np" => f.agents = number(a, v, 1, 16)?
             "--alias" => f.alias = v
@@ -72,7 +74,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--sleep-idle-seconds" => f.sleep_idle_s = number(a, v, 0, 1_000_000)?
             "--pooling" => f.pooling = v
             // Accepted for drop-in llama-server / llmkube compatibility.
-            "--n-gpu-layers" | "-ngl" | "--batch-size" | "--ubatch-size" | "--threads" | "-t" |
+            "--n-gpu-layers" | "-ngl" | "--batch-size" | "--threads" | "-t" |
             "--cache-ram" | "--cache-type-k" | "--cache-type-v" | "--flash-attn" | "--load-mode" => {}
             _ => fail bcpp.GpuError { message: "unknown flag: $a\n$USAGE" }
         }
@@ -136,7 +138,7 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
 }
 
 priv fn serve_bert(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
-    let en = BertEngine.open(f.model, f.ctx, f.alias)?
+    let en = BertEngine.open(f.model, f.ctx, f.ubatch, f.alias)?
     let mode = if en.gr.config.has_cls_head { "rerank+embed" } else { "embed" }
     let about = "${en.model_name} (bert $mode), context ${en.gr.max_tokens}"
     let state = std.sync.Shared.new_mutex<BertEngine>(move en)
