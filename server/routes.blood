@@ -92,7 +92,7 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
     let reply = match route {
         R_HEALTH => {
             maybe_sleep(mut en, created)
-            json(200, "{\"status\":\"ok\",\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps}}")
+            json(200, "{\"status\":\"ok\",\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps},\"last_gpu_ms\":${en.gr.last_gpu_ns / 1_000_000}}")
         }
         R_PROPS => {
             maybe_sleep(mut en, created)
