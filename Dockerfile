@@ -1,14 +1,15 @@
 # Multi-stage Vulkan build for llama.blood (AMD RADV / Intel ANV / NVIDIA / Lavapipe).
 # Exposes /usr/local/bin/llama-server as a drop-in container for llmkube.
 
-FROM debian:bookworm-slim AS builder
+FROM ubuntu:24.04 AS builder
 
+ARG DEBIAN_FRONTEND=noninteractive
 ARG BLOOD_VERSION=0.0.22
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl clang lld glslang-tools python3 \
+      ca-certificates curl git clang lld glslang-tools python3 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /opt/blood && \
+RUN mkdir -p /opt/blood /out && \
     curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
       | tar -xzf - -C /opt/blood && \
     ln -s /opt/blood/blood /usr/local/bin/blood
@@ -21,8 +22,9 @@ RUN bash tools/build_vulkan.sh && \
     blood build bcpp.main --release -o /out/blood_cpp && \
     blood build llama_blood_server.main --release -o /out/llama-server
 
-FROM debian:bookworm-slim AS runtime
+FROM ubuntu:24.04 AS runtime
 
+ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl libvulkan1 mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/*
