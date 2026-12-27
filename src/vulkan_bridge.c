@@ -162,6 +162,7 @@ typedef struct {
     VkCommandBuffer cached_cmd;
     VkFence cached_fence;
     bool cache_busy;
+    uint64_t cb_seq;
 } bc_queue;
 
 typedef struct {
@@ -194,7 +195,14 @@ typedef struct {
     uint32_t words_mask;
     uint32_t primary_u_slot;
     uint32_t secondary_u_slot;
+    char name[48];
 } bc_pipe;
+
+#define BC_PROF_MAX 768
+typedef struct {
+    const char *name;
+    uint32_t gx;
+} bc_prof_entry;
 
 typedef struct {
     uint32_t kind;
@@ -206,6 +214,9 @@ typedef struct {
     bool submitted;
     bool has_timestamps;
     bool from_pool;
+    bool prof_active;
+    uint32_t prof_count;
+    bc_prof_entry *prof_entries;
 } bc_cb;
 
 typedef struct {
@@ -1177,6 +1188,7 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     p->words_mask = words_mask;
     p->primary_u_slot = primary_u;
     p->secondary_u_slot = secondary_u;
+    snprintf(p->name, sizeof p->name, "%s", s);
     memcpy(p->consts, c_vals, 5 * sizeof(uint32_t));
     atomic_fetch_add(&l->refs, 1);
     *out_pipe = bc_handle(p);
@@ -1255,8 +1267,26 @@ int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
         }
     }
 
+    uint64_t seq = 0;
+    pthread_mutex_lock(&d->queue_lock);
+    seq = ++q->cb_seq;
+    pthread_mutex_unlock(&d->queue_lock);
+
     const char *want_ts = getenv("LLAMA_BLOOD_VK_TIMESTAMPS");
-    if (want_ts && strcmp(want_ts, "1") == 0 && d->timestamp_period > 0.0f && d->timestamp_valid_bits > 0) {
+    if (seq == 5 && d->timestamp_period > 0.0f && d->timestamp_valid_bits > 0) {
+        VkQueryPoolCreateInfo qpci = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = BC_PROF_MAX * 2,
+        };
+        if (d->CreateQueryPool(d->dev, &qpci, NULL, &c->qpool) == VK_SUCCESS) {
+            c->prof_entries = calloc(BC_PROF_MAX, sizeof(bc_prof_entry));
+            if (c->prof_entries) {
+                d->CmdResetQueryPool(c->cmd, c->qpool, 0, BC_PROF_MAX * 2);
+                c->prof_active = true;
+            }
+        }
+    } else if (want_ts && strcmp(want_ts, "1") == 0 && d->timestamp_period > 0.0f && d->timestamp_valid_bits > 0) {
         VkQueryPoolCreateInfo qpci = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP,
@@ -1332,7 +1362,15 @@ int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uin
     }
     d->CmdBindPipeline(e->cb->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
     d->CmdPushConstants(e->cb->cmd, d->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bc_vk_pc), &e->pc);
-    d->CmdDispatch(e->cb->cmd, gx, gy, gz);
+    if (e->cb->prof_active && e->cb->prof_count < BC_PROF_MAX) {
+        uint32_t idx = e->cb->prof_count++;
+        e->cb->prof_entries[idx] = (bc_prof_entry){ .name = p->name, .gx = gx };
+        d->CmdWriteTimestamp(e->cb->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, e->cb->qpool, idx * 2);
+        d->CmdDispatch(e->cb->cmd, gx, gy, gz);
+        d->CmdWriteTimestamp(e->cb->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e->cb->qpool, idx * 2 + 1);
+    } else {
+        d->CmdDispatch(e->cb->cmd, gx, gy, gz);
+    }
     return 0;
 }
 
@@ -1396,7 +1434,43 @@ int32_t bc_cb_wait(uint64_t cb, uint64_t *t0, uint64_t *t1) {
     uint64_t done_ns = bc_now_ns();
     uint64_t start_ns = c->submit_ns;
     uint64_t end_ns = done_ns >= start_ns ? done_ns : start_ns;
-    if (r == VK_SUCCESS && c->has_timestamps) {
+    if (r == VK_SUCCESS && c->prof_active && c->prof_count > 0) {
+        uint32_t nq = c->prof_count * 2;
+        uint64_t *ts = calloc(nq, sizeof(uint64_t));
+        if (ts && d->GetQueryPoolResults(d->dev, c->qpool, 0, nq, nq * sizeof(uint64_t), ts,
+                                         sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            struct { const char *name; uint32_t calls; double ms; double max_ms; uint32_t max_gx; } agg[32];
+            int n_agg = 0;
+            double sum_ms = 0.0;
+            for (uint32_t i = 0; i < c->prof_count; i++) {
+                uint64_t t_a = ts[i * 2], t_b = ts[i * 2 + 1];
+                double ms = (t_b >= t_a) ? ((double)(t_b - t_a) * (double)d->timestamp_period / 1e6) : 0.0;
+                sum_ms += ms;
+                int f = -1;
+                for (int j = 0; j < n_agg; j++) {
+                    if (strcmp(agg[j].name, c->prof_entries[i].name) == 0) { f = j; break; }
+                }
+                if (f < 0 && n_agg < 32) {
+                    f = n_agg++;
+                    agg[f].name = c->prof_entries[i].name;
+                    agg[f].calls = 0; agg[f].ms = 0.0; agg[f].max_ms = 0.0; agg[f].max_gx = 0;
+                }
+                if (f >= 0) {
+                    agg[f].calls++;
+                    agg[f].ms += ms;
+                    if (ms > agg[f].max_ms) { agg[f].max_ms = ms; agg[f].max_gx = c->prof_entries[i].gx; }
+                }
+            }
+            double span_ms = (ts[nq - 1] >= ts[0]) ? ((double)(ts[nq - 1] - ts[0]) * (double)d->timestamp_period / 1e6) : 0.0;
+            fprintf(stderr, "llama-blood-vk profile (cb#5, dispatches=%u, wall=%.2f ms, gpu_span=%.2f ms, sum=%.2f ms):\n",
+                    c->prof_count, (double)(end_ns - start_ns) / 1e6, span_ms, sum_ms);
+            for (int j = 0; j < n_agg; j++) {
+                fprintf(stderr, "  %-24s calls=%3u total=%6.2f ms max=%5.2f ms (gx=%u)\n",
+                        agg[j].name, agg[j].calls, agg[j].ms, agg[j].max_ms, agg[j].max_gx);
+            }
+        }
+        free(ts);
+    } else if (r == VK_SUCCESS && c->has_timestamps) {
         uint64_t ts[2] = {0, 0};
         if (d->GetQueryPoolResults(d->dev, c->qpool, 0, 2, sizeof ts, ts, sizeof(uint64_t),
                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
@@ -1452,6 +1526,7 @@ void bc_release(uint64_t h) {
             bc_queue *q = c->queue;
             bc_dev *d = q->dev;
             if (c->qpool) d->DestroyQueryPool(d->dev, c->qpool, NULL);
+            free(c->prof_entries);
             bool parked = false;
             if (c->cmd && c->fence) {
                 pthread_mutex_lock(&d->queue_lock);

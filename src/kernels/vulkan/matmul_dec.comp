@@ -121,8 +121,8 @@ void main() {
 
         for (uint k_blk = blk_id; k_blk < n_blocks; k_blk += 4u) {
             uint k0 = k_blk << 8u;
-            Vec4Buf xrl = Vec4Buf(x_base + uint64_t(k0 + x_off_lo) * 4ul);
-            Vec4Buf xrh = Vec4Buf(x_base + uint64_t(k0 + x_off_hi) * 4ul);
+            ROVec4Buf xrl = ROVec4Buf(x_base + uint64_t(k0 + x_off_lo) * 4ul);
+            ROVec4Buf xrh = ROVec4Buf(x_base + uint64_t(k0 + x_off_hi) * 4ul);
             vec4 xl0 = xrl.v[0], xl1 = xrl.v[1];
             vec4 xh0 = xrh.v[0], xh1 = xrh.v[1];
             float sx_lo = dot(xl0 + xl1, vec4(1.0));
@@ -131,9 +131,9 @@ void main() {
             for (uint r = 0u; r < 4u; r++) {
 #if defined(FMT_Q4_K)
                 uint64_t b = pc.ptr[0] + uint64_t(row0 + r) * uint64_t(row_bytes) + uint64_t(k_blk) * 144ul;
-                uvec4 hdr = UVec4Buf(b).v[0];
-                uint q0 = U32Buf(b + qs_lane_off).v[0];
-                uint q1 = U32Buf(b + qs_lane_off + 4ul).v[0];
+                uvec4 hdr = ROUVec4Buf(b).v[0];
+                uint q0 = ROU32Buf(b + qs_lane_off).v[0];
+                uint q1 = ROU32Buf(b + qs_lane_off + 4ul).v[0];
                 vec2 dm = unpackHalf2x16(hdr.x);
                 uint ls_lo, lm_lo, ls_hi, lm_hi;
                 q4k_scale_min(hdr.y, hdr.z, hdr.w, j_lo, ls_lo, lm_lo);
@@ -146,10 +146,10 @@ void main() {
                         + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
 #else
                 uint64_t b = pc.ptr[0] + uint64_t(row0 + r) * uint64_t(row_bytes) + uint64_t(k_blk) * 210ul;
-                uint ql0 = U32A2(b + ql_lane_off).v[0];
-                uint ql1 = U32A2(b + ql_lane_off + 4ul).v[0];
-                uint qh0 = U32A2(b + qh_lane_off).v[0];
-                uint qh1 = U32A2(b + qh_lane_off + 4ul).v[0];
+                uint ql0 = ROU32A2(b + ql_lane_off).v[0];
+                uint ql1 = ROU32A2(b + ql_lane_off + 4ul).v[0];
+                uint qh0 = ROU32A2(b + qh_lane_off).v[0];
+                uint qh1 = ROU32A2(b + qh_lane_off + 4ul).v[0];
                 float d_base = load_f16(b + 208ul);
                 float sc_lo = d_base * float(load_i8(b + sc_lo_off));
                 float sc_hi = d_base * float(load_i8(b + sc_hi_off));
