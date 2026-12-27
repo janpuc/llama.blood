@@ -3,20 +3,22 @@
 #include "common.glsl"
 
 // Quantized prefill matmul: Y [n_rows, n_out] = X [n_rows, n_in] * W^T, for 1..512 rows.
-// 64x64 output tile, 256 threads (16x16 grid of 4x4 register accumulators = 16 FP32 regs/thread).
-// Matches enc_matmul_pre.blood grid/block geometry and fits in 17.9 KB LDS (no bank conflicts).
+// 32x32 output tile with PRE_K = 64, 256 threads (16x16 grid of 2x2 accumulators):
+// - 2x more workgroups on 1024-wide BERT/reranker matrices (fixes CU tail under-utilization on 11 CUs).
+// - 2x fewer workgroup barriers per matmul (PRE_K = 64 vs 32).
+// - Zero wasted rows for 17..32 token reranker sequences, plus fast Q8_0 4-lane scale broadcast.
 
-const uint PRE_R = 64u;
-const uint PRE_O = 64u;
-const uint PRE_K = 32u;
-const uint PRE_KS = 36u;
-const uint PRE_OS = 68u;
+const uint PRE_R = 32u;
+const uint PRE_O = 32u;
+const uint PRE_K = 64u;
+const uint PRE_KS = 68u;
+const uint PRE_OS = 36u;
 const uint PRE_THREADS = 256u;
 
 layout(local_size_x = PRE_THREADS, local_size_y = 1, local_size_z = 1) in;
 
-shared float xs[PRE_R * PRE_KS];
-shared float ws[PRE_K * PRE_OS];
+shared float xs[PRE_R * PRE_KS]; // 32 * 68 * 4 = 8.7 KB
+shared float ws[PRE_K * PRE_OS]; // 64 * 36 * 4 = 9.2 KB (17.9 KB total LDS)
 
 void decode8_fmt(uint64_t row, uint k, uint part, out float w[8]) {
 #if defined(FMT_Q4_0)
@@ -46,29 +48,29 @@ void main() {
     uint o0 = gl_WorkGroupID.x * PRE_O;
     uint r0 = gl_WorkGroupID.y * PRE_R;
 
-    // 256 threads: 64 output columns x 4 quarters of 8 weights each.
-    uint wo = tid / 4u;
-    uint part = tid & 3u;
+    // 256 threads: 32 output columns x 8 chunks of 8 weights (2x 32-weight blocks per column).
+    uint wo = tid >> 3u;           // 0..31
+    uint sub8 = tid & 7u;          // 0..7
+    uint blk32 = (sub8 >> 2u) * 32u; // 0 or 32
+    uint part = sub8 & 3u;         // 0..3
     bool w_ok = (o0 + wo) < n_out;
     uint64_t w_row = pc.ptr[0] + uint64_t(w_ok ? (o0 + wo) : 0u) * uint64_t(row_bytes);
 
-    // 16x16 thread layout over 64x64 tile: each thread accumulates 4 rows x 4 cols.
-    uint tr = (tid / 16u) * 4u;
-    uint tc = (tid % 16u) * 4u;
+    // 16x16 thread layout over 32x32 tile: each thread accumulates 2 rows x 2 cols.
+    uint tr = (tid >> 4u) * 2u;     // 0, 2, ..., 30
+    uint tc = (tid & 15u) * 2u;    // 0, 2, ..., 30
 
-    vec4 acc0 = vec4(0.0);
-    vec4 acc1 = vec4(0.0);
-    vec4 acc2 = vec4(0.0);
-    vec4 acc3 = vec4(0.0);
+    vec2 acc0 = vec2(0.0);
+    vec2 acc1 = vec2(0.0);
 
     for (uint k = 0u; k < n_in; k += PRE_K) {
-        // Cooperative load of X tile [64, 32] as vec4s (512 loads / 256 threads = 2 per thread).
+        // Cooperative load of X tile [32, 64] as vec4s (512 loads / 256 threads = 2 per thread).
         for (uint e = tid; e < (PRE_R * PRE_K) / 4u; e += PRE_THREADS) {
-            uint r = e / (PRE_K / 4u);
-            uint c = (e % (PRE_K / 4u)) * 4u;
+            uint r = e >> 4u;
+            uint c = (e & 15u) << 2u;
             vec4 xv = vec4(0.0);
             if (r0 + r < n_rows && k + c < n_in) {
-                xv = Vec4Buf(pc.ptr[1] + (uint64_t(r0 + r) * uint64_t(n_in) + uint64_t(k + c)) * 4ul).v[0];
+                xv = ROVec4Buf(pc.ptr[1] + (uint64_t(r0 + r) * uint64_t(n_in) + uint64_t(k + c)) * 4ul).v[0];
             }
             uint dst = r * PRE_KS + c;
             xs[dst + 0u] = xv.x;
@@ -77,14 +79,36 @@ void main() {
             xs[dst + 3u] = xv.w;
         }
 
-        // Cooperative dequant of W tile [32, 64] (1 decode8 per thread).
-        uint j0 = 8u * part;
-        if (w_ok) {
+        // Cooperative dequant of W tile [64, 32] (1 decode8 per thread).
+        uint j0 = blk32 + 8u * part;
+        if (w_ok && (k + blk32) < n_in) {
+#if defined(FMT_Q8_0)
+            uint64_t b = w_row + uint64_t((k + blk32) / 32u) * 34ul;
+            float d;
+            if (gl_SubgroupSize >= 4u) {
+                if (part == 0u) d = load_f16(b);
+                d = subgroupShuffle(d, gl_SubgroupInvocationID & ~3u);
+            } else {
+                d = load_f16(b);
+            }
+            uint q0 = ROU32A2(b + 2ul + uint64_t(8u * part)).v[0];
+            uint q1 = ROU32A2(b + 6ul + uint64_t(8u * part)).v[0];
+            int s0 = int(q0), s1 = int(q1);
+            ws[(j0 + 0u) * PRE_OS + wo] = float(bitfieldExtract(s0, 0, 8)) * d;
+            ws[(j0 + 1u) * PRE_OS + wo] = float(bitfieldExtract(s0, 8, 8)) * d;
+            ws[(j0 + 2u) * PRE_OS + wo] = float(bitfieldExtract(s0, 16, 8)) * d;
+            ws[(j0 + 3u) * PRE_OS + wo] = float(bitfieldExtract(s0, 24, 8)) * d;
+            ws[(j0 + 4u) * PRE_OS + wo] = float(bitfieldExtract(s1, 0, 8)) * d;
+            ws[(j0 + 5u) * PRE_OS + wo] = float(bitfieldExtract(s1, 8, 8)) * d;
+            ws[(j0 + 6u) * PRE_OS + wo] = float(bitfieldExtract(s1, 16, 8)) * d;
+            ws[(j0 + 7u) * PRE_OS + wo] = float(bitfieldExtract(s1, 24, 8)) * d;
+#else
             float wv[8];
-            decode8_fmt(w_row, k, part, wv);
+            decode8_fmt(w_row, k + blk32, part, wv);
             for (uint i = 0u; i < 8u; i++) {
                 ws[(j0 + i) * PRE_OS + wo] = wv[i];
             }
+#endif
         } else {
             for (uint i = 0u; i < 8u; i++) {
                 ws[(j0 + i) * PRE_OS + wo] = 0.0;
@@ -93,29 +117,26 @@ void main() {
         barrier();
 
         if (r0 + tr < n_rows) {
+            uint x0_base = (tr + 0u) * PRE_KS;
+            uint x1_base = (tr + 1u) * PRE_KS;
             for (uint kk = 0u; kk < PRE_K; kk++) {
                 uint wbase = kk * PRE_OS + tc;
-                vec4 b = vec4(ws[wbase + 0u], ws[wbase + 1u], ws[wbase + 2u], ws[wbase + 3u]);
-                acc0 = fma(vec4(xs[(tr + 0u) * PRE_KS + kk]), b, acc0);
-                acc1 = fma(vec4(xs[(tr + 1u) * PRE_KS + kk]), b, acc1);
-                acc2 = fma(vec4(xs[(tr + 2u) * PRE_KS + kk]), b, acc2);
-                acc3 = fma(vec4(xs[(tr + 3u) * PRE_KS + kk]), b, acc3);
+                vec2 b = vec2(ws[wbase + 0u], ws[wbase + 1u]);
+                acc0 = fma(vec2(xs[x0_base + kk]), b, acc0);
+                acc1 = fma(vec2(xs[x1_base + kk]), b, acc1);
             }
         }
         barrier();
     }
 
-    vec4 rows_out[4] = vec4[4](acc0, acc1, acc2, acc3);
-    for (uint i = 0u; i < 4u; i++) {
-        uint rr = r0 + tr + i;
-        if (rr < n_rows) {
-            uint64_t row_base = pc.ptr[2] + uint64_t(rr) * uint64_t(n_out) * 4ul;
-            for (uint j = 0u; j < 4u; j++) {
-                uint cc = o0 + tc + j;
-                if (cc < n_out) {
-                    F32Buf(row_base + uint64_t(cc) * 4ul).v[0] = rows_out[i][j];
-                }
-            }
-        }
+    if (r0 + tr < n_rows) {
+        uint64_t row_base = pc.ptr[2] + uint64_t(r0 + tr) * uint64_t(n_out) * 4ul;
+        if (o0 + tc < n_out) F32Buf(row_base + uint64_t(o0 + tc) * 4ul).v[0] = acc0.x;
+        if (o0 + tc + 1u < n_out) F32Buf(row_base + uint64_t(o0 + tc + 1u) * 4ul).v[0] = acc0.y;
+    }
+    if (r0 + tr + 1u < n_rows) {
+        uint64_t row_base = pc.ptr[2] + uint64_t(r0 + tr + 1u) * uint64_t(n_out) * 4ul;
+        if (o0 + tc < n_out) F32Buf(row_base + uint64_t(o0 + tc) * 4ul).v[0] = acc1.x;
+        if (o0 + tc + 1u < n_out) F32Buf(row_base + uint64_t(o0 + tc + 1u) * 4ul).v[0] = acc1.y;
     }
 }

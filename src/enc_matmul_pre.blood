@@ -7,9 +7,11 @@ priv const PRE_O: u32 = 64
 priv const PRE_THREADS: u32 = 256
 
 @derive(Copy)
-pub struct MatmulPrePipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe }
+pub struct MatmulPrePipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv tile: u32 }
 
 pub fn MatmulPrePipes.open(g: Gpu, s: Shape) -> MatmulPrePipes needs { GpuSys } fails { GpuError } {
+    let t = g.info(7u32).to_u32()
+    let tile = if t > 0 { t } else { PRE_O }
     MatmulPrePipes {
         q4_0: g.pipeline("mul_mm_pre_q4_0", s.consts())?,
         q4_1: g.pipeline("mul_mm_pre_q4_1", s.consts())?,
@@ -18,6 +20,7 @@ pub fn MatmulPrePipes.open(g: Gpu, s: Shape) -> MatmulPrePipes needs { GpuSys } 
         q8_0: g.pipeline("mul_mm_pre_q8_0", s.consts())?,
         f16: g.pipeline("mul_mm_pre_f16", s.consts())?,
         bf16: g.pipeline("mul_mm_pre_bf16", s.consts())?,
+        tile: tile,
     }
 }
 
@@ -36,10 +39,11 @@ pub fn MatmulPrePipes.enc(p: MatmulPrePipes, e: Enc, w: Buf, t: TensorRef, x: At
     let block = if t.ggml_type == 14 || t.ggml_type == 12 { 256u32 } else { 32u32 }
     if n_rows == 0 || n_rows > 512 { fail GpuError { message: "mul_mm_pre takes 1 to 512 rows, got $n_rows" } }
     if t.n_in % block != 0 { fail GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out}" } }
+    let tile = p.tile
     e.pipe(pipe)?
     e.buf(0, w, t.off)?
     e.buf(1, x.buf, x.off)?
     e.buf(2, y.buf, y.off)?
     e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
-    e.dispatch([(t.n_out + PRE_O - 1) / PRE_O, (n_rows + PRE_R - 1) / PRE_R, 1u32], [PRE_THREADS, 1u32, 1u32])?
+    e.dispatch([(t.n_out + tile - 1) / tile, (n_rows + tile - 1) / tile, 1u32], [PRE_THREADS, 1u32, 1u32])?
 }

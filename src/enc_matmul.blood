@@ -8,10 +8,12 @@ priv const MM_OUT: u32 = 16
 priv const MM_IN: u32 = 256
 
 @derive(Copy)
-pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32 }
+pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32, priv r1_tile: u32 }
 
 pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails { GpuError } {
     let r = s.rows
+    let t = g.info(6u32).to_u32()
+    let r1_tile = if t > 0 { t } else { MM_OUT }
     MatmulPipes {
         q4_0: g.pipeline("mul_mm_dec_q4_0_r$r", s.consts())?,
         q4_1: g.pipeline("mul_mm_dec_q4_1_r$r", s.consts())?,
@@ -21,6 +23,7 @@ pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails 
         f16: g.pipeline("mul_mm_dec_f16_r$r", s.consts())?,
         bf16: g.pipeline("mul_mm_dec_bf16_r$r", s.consts())?,
         rows: r,
+        r1_tile: r1_tile,
     }
 }
 
@@ -36,11 +39,10 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
         _ => fail GpuError { message: "unsupported weight type ${t.ggml_type}" }
     }
     if n_rows != p.rows { fail GpuError { message: "matmul built for ${p.rows} rows, got $n_rows" } }
-    let out_tile = if n_rows == 16 { 32u32 } else if n_rows == 1 { 4u32 } else { MM_OUT }
+    let out_tile = if n_rows == 16 { 32u32 } else if n_rows == 1 { p.r1_tile } else { MM_OUT }
     if t.n_in % MM_IN != 0 || t.n_out % out_tile != 0 {
         fail GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out}" }
     }
-    // r1 uses 4 output cols/WG (2 cols per wave64 -> 4x wavefront count on small layer matrices).
     let threads = if n_rows == 1 { 128u32 } else if n_rows == 16 || (t.ggml_type != 2 && t.ggml_type != 3) { 256u32 } else { 512u32 }
     let gx = t.n_out / out_tile
     e.pipe(pipe)?

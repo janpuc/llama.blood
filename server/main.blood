@@ -24,6 +24,7 @@ priv struct Flags {
     reranking: bool
     pooling: str
     metrics: bool
+    kv_q8: bool
 }
 
 priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError } {
@@ -37,7 +38,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
     let f = Flags {
         model: "", host: "127.0.0.1", port: 8080, ctx: 8192, ubatch: 0, tail: 1024, agents: 16,
         alias: "", template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20,
-        sleep_idle_s: 0, embedding: false, reranking: false, pooling: "", metrics: false,
+        sleep_idle_s: 0, embedding: false, reranking: false, pooling: "", metrics: false, kv_q8: false,
     }
     let i: u64 = 0
     if !args[0].starts_with("-") {
@@ -52,6 +53,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--embedding" => { f.embedding = true; continue }
             "--reranking" => { f.reranking = true; continue }
             "--metrics" => { f.metrics = true; continue }
+            "--kv-q8" => { f.kv_q8 = true; continue }
             "--cont-batching" => { continue }
             _ => {}
         }
@@ -73,9 +75,12 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--kv-cache-size" => f.kv_gb = number(a, v, 1, 1_000_000)?
             "--sleep-idle-seconds" => f.sleep_idle_s = number(a, v, 0, 1_000_000)?
             "--pooling" => f.pooling = v
+            "--cache-type-k" | "--cache-type-v" => {
+                if v.starts_with("q8") || v.starts_with("q4") { f.kv_q8 = true }
+            }
             // Accepted for drop-in llama-server / llmkube compatibility.
             "--n-gpu-layers" | "-ngl" | "--batch-size" | "--threads" | "-t" |
-            "--cache-ram" | "--cache-type-k" | "--cache-type-v" | "--flash-attn" | "--load-mode" => {}
+            "--cache-ram" | "--flash-attn" | "--load-mode" => {}
             _ => fail bcpp.GpuError { message: "unknown flag: $a\n$USAGE" }
         }
     }
@@ -117,6 +122,10 @@ priv fn open_kv(g: bcpp.Gpu, m: bcpp.Model, dir: str, limit: u64, reserve: u64) 
 }
 
 pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    Engine.open_ex(path, ctx, tail, agents, template, no_think, kv_dir, kv_limit, kv_reserve, false)?
+}
+
+pub fn Engine.open_ex(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64, kv_q8: bool) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     let g = bcpp.Gpu.open()?
     let m = bcpp.Model.open(g, path)?
     let tok = bcpp.Tokenizer.from_head(m.head)?
@@ -124,7 +133,7 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
     let style = bcpp.chat_style_for(m.head, template)?
     let trained = m.config.context_length
     let most = if trained > 0 { std.num.min(ctx, trained) } else { ctx }
-    let gr = bcpp.Graph.open(g, m, most, tail, agents)?
+    let gr = bcpp.Graph.open_ex(g, m, most, tail, agents, kv_q8)?
     gr.open_row_sizes()?
     let widest: u64 = 1
     for t in tok.vocab { widest = std.num.max(widest, t.len()) }
@@ -166,12 +175,13 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     // Free disk space a save leaves, in GB. Only tests change it.
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
-    let en = Engine.open(f.model, f.ctx, f.tail, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
+    let en = Engine.open_ex(f.model, f.ctx, f.tail, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve, f.kv_q8)?
     if !f.alias.is_empty() { en.host.model = f.alias.clone() }
     en.gr.set_sleep_path(f.model.clone())
     en.sleep_idle_s = f.sleep_idle_s
     en.last_active_s = std.sys.Clock.wall().ns / 1_000_000_000
-    let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once"
+    let kv_tag = if f.kv_q8 { ", kv=q8" } else { "" }
+    let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once$kv_tag"
     let state = std.sync.Shared.new_mutex<Engine>(move en)
     defer std.sync.Shared.release_mutex<Engine>(move state)
     let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?

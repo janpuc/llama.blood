@@ -650,6 +650,8 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 0: case 1: return d->total_mem;
         case 2: return atomic_load(&d->allocated);
         case 5: return (uint64_t)getpagesize();
+        case 6: return 4;  // Vulkan r1 matmul_dec OUT_TILE
+        case 7: return 32; // Vulkan matmul_pre PRE_R / PRE_O
         default: return 0;
     }
 }
@@ -1117,8 +1119,10 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     memcpy(s, name, name_len);
     s[name_len] = 0;
     if (n_consts > 5) return bc_fail("a kernel takes at most 5 constants");
-    uint32_t c_vals[6] = {0};
+    uint32_t c_vals[7] = {0};
     if (n_consts) memcpy(c_vals, consts, n_consts * 4);
+    c_vals[6] = (c_vals[4] >> 31) & 1u; // FC_KV_Q8 packed in high bit of chunk
+    c_vals[4] &= 0x7FFFFFFFu;
     c_vals[5] = c_vals[3] >= 4 ? c_vals[3] / 4 : 1; // local_size_x_id=5 for attn_merge
 
     uint32_t words_mask = 0, primary_u = 0, secondary_u = 255, req_tx = 0, req_ty = 1, req_tz = 1;
@@ -1150,12 +1154,12 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     VkShaderModule mod = VK_NULL_HANDLE;
     VK_TRY(d->CreateShaderModule(d->dev, &smci, NULL, &mod), "vkCreateShaderModule");
 
-    VkSpecializationMapEntry map_entries[6];
-    for (uint32_t i = 0; i < 6; i++) {
+    VkSpecializationMapEntry map_entries[7];
+    for (uint32_t i = 0; i < 7; i++) {
         map_entries[i] = (VkSpecializationMapEntry){ .constantID = i, .offset = i * 4, .size = 4 };
     }
     VkSpecializationInfo spec = {
-        .mapEntryCount = 6,
+        .mapEntryCount = 7,
         .pMapEntries = map_entries,
         .dataSize = sizeof(c_vals),
         .pData = c_vals,
@@ -1272,8 +1276,9 @@ int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
     seq = ++q->cb_seq;
     pthread_mutex_unlock(&d->queue_lock);
 
+    const char *want_prof = getenv("LLAMA_BLOOD_VK_PROFILE");
     const char *want_ts = getenv("LLAMA_BLOOD_VK_TIMESTAMPS");
-    if (seq == 5 && d->timestamp_period > 0.0f && d->timestamp_valid_bits > 0) {
+    if (want_prof && strcmp(want_prof, "1") == 0 && seq == 5 && d->timestamp_period > 0.0f && d->timestamp_valid_bits > 0) {
         VkQueryPoolCreateInfo qpci = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP,

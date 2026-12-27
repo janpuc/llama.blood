@@ -8,10 +8,15 @@ pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe }
 priv const ATTN_TAIL_THREADS: u32 = 128
 
 pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
+    AttnTailPipes.open_ex(g, s, false)?
+}
+
+pub fn AttnTailPipes.open_ex(g: Gpu, s: Shape, kv_q8: bool) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
     let r = s.heads / s.kv_heads
+    let c = [s.rows, s.heads, s.kv_heads, s.head_dim, if kv_q8 { s.chunk | 0x80000000u32 } else { s.chunk }]
     AttnTailPipes {
-        tail: g.pipeline("attn_tail_b${s.rows}_r${r}_d${s.head_dim}", s.consts())?,
-        prefill: g.pipeline("attn_prefill_r${r}_d${s.head_dim}", s.consts())?,
+        tail: g.pipeline("attn_tail_b${s.rows}_r${r}_d${s.head_dim}", c)?,
+        prefill: g.pipeline("attn_prefill_r${r}_d${s.head_dim}", c)?,
     }
 }
 

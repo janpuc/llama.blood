@@ -218,6 +218,86 @@ void main() {
 }
 #endif
 
+#if defined(OP_KV_STORE_Q8) || defined(OP_KV_STORE_SPLIT_Q8)
+// Per-head symmetric int8 KV cache write: [float32 scale, int8 q[head_dim]] = head_dim + 4 bytes.
+// Grid: (n_heads, n_rows, 1), Block: (64, 1, 1). Supports head_dim = 64 or 128.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared float sm_k[16];
+shared float sm_v[16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint gy = gl_WorkGroupID.y;
+    uint n_rows = pc.u[0];
+    uint n_heads = pc.u[1];
+    uint head_dim = pc.u[2];
+    uint head_stride = pc.u[3];
+    if (g >= n_heads || gy >= n_rows) return;
+    uint half_d = head_dim / 2u;
+#if defined(OP_KV_STORE_SPLIT_Q8)
+    uint step = half_d;
+    uint d = tid;
+#else
+    uint step = 1u;
+    uint d = 2u * tid;
+#endif
+    float rk0 = 0.0, rk1 = 0.0, v0 = 0.0, v1 = 0.0;
+    float lk = 0.0, lv = 0.0;
+    if (tid < half_d) {
+        uint64_t src_b = ((uint64_t(gy) * uint64_t(n_heads) + uint64_t(g)) * uint64_t(head_dim) + uint64_t(d)) * 4ul;
+        uint64_t step_f = uint64_t(step) * 4ul;
+        float f = F32Buf(pc.ptr[4]).v[tid];
+        uint pos = U32Buf(pc.ptr[5]).v[gy];
+        vec2 r = rot_pair(F32Buf(pc.ptr[0] + src_b).v[0], F32Buf(pc.ptr[0] + src_b + step_f).v[0], f, pos);
+        rk0 = r.x;
+        rk1 = r.y;
+        v0 = F32Buf(pc.ptr[1] + src_b).v[0];
+        v1 = F32Buf(pc.ptr[1] + src_b + step_f).v[0];
+        lk = max(abs(rk0), abs(rk1));
+        lv = max(abs(v0), abs(v1));
+    }
+    float mk = subgroupMax(lk);
+    float mv = subgroupMax(lv);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            sm_k[gl_SubgroupID] = mk;
+            sm_v[gl_SubgroupID] = mv;
+        }
+        barrier();
+        float tk = 0.0;
+        float tv = 0.0;
+        for (uint sg = 0u; sg < gl_NumSubgroups; sg++) {
+            tk = max(tk, sm_k[sg]);
+            tv = max(tv, sm_v[sg]);
+        }
+        mk = tk;
+        mv = tv;
+    }
+    uint row_base = U32Buf(pc.ptr[6]).v[gy];
+    uint64_t slot_idx = uint64_t(row_base / head_dim) + uint64_t(g) * uint64_t(head_stride / head_dim);
+    uint64_t dst_slot = slot_idx * uint64_t(head_dim + 4u);
+    float sk = mk > 0.0 ? (mk / 127.0) : 0.0;
+    float sv = mv > 0.0 ? (mv / 127.0) : 0.0;
+    if (tid == 0u) {
+        F32Buf(pc.ptr[2] + dst_slot).v[0] = sk;
+        F32Buf(pc.ptr[3] + dst_slot).v[0] = sv;
+    }
+    if (tid < half_d) {
+        float ik = sk > 0.0 ? (1.0 / sk) : 0.0;
+        float iv = sv > 0.0 ? (1.0 / sv) : 0.0;
+        int qk0 = clamp(int(roundEven(rk0 * ik)), -127, 127);
+        int qk1 = clamp(int(roundEven(rk1 * ik)), -127, 127);
+        int qv0 = clamp(int(roundEven(v0 * iv)), -127, 127);
+        int qv1 = clamp(int(roundEven(v1 * iv)), -127, 127);
+        BytesBuf(pc.ptr[2] + dst_slot + 4ul + uint64_t(d)).v[0] = uint8_t(uint(qk0) & 0xFFu);
+        BytesBuf(pc.ptr[2] + dst_slot + 4ul + uint64_t(d + step)).v[0] = uint8_t(uint(qk1) & 0xFFu);
+        BytesBuf(pc.ptr[3] + dst_slot + 4ul + uint64_t(d)).v[0] = uint8_t(uint(qv0) & 0xFFu);
+        BytesBuf(pc.ptr[3] + dst_slot + 4ul + uint64_t(d + step)).v[0] = uint8_t(uint(qv1) & 0xFFu);
+    }
+}
+#endif
+
 #if defined(OP_SWIGLU)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 

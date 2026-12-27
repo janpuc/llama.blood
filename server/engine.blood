@@ -206,7 +206,7 @@ priv fn Engine.start_group(mut en: Engine, now: u64) -> bool {
             prompts.push(en.gens[i].prompt.clone())
         }
     }
-    if waiting.is_empty() || now - en.gens[waiting[0]].arrived < COALESCE_NS { return false }
+    if waiting.is_empty() || (en.slots.len() > 1 && now - en.gens[waiting[0]].arrived < COALESCE_NS) { return false }
     let (picked, share) = plan_group(prompts, en.slots.len(), en.rest_max())
     // Keep the part of the cache that this group needs too.
     let had = en.gr.prefix_len.to_u64()

@@ -26,8 +26,10 @@ compile_one rms_norm       ops.comp -DOP_RMS_NORM
 compile_one add_rms_norm   ops.comp -DOP_ADD_RMS_NORM
 compile_one rope_q         ops.comp -DOP_ROPE_Q
 compile_one rope_q_split   ops.comp -DOP_ROPE_Q_SPLIT
-compile_one kv_store       ops.comp -DOP_KV_STORE
-compile_one kv_store_split ops.comp -DOP_KV_STORE_SPLIT
+compile_one kv_store         ops.comp -DOP_KV_STORE
+compile_one kv_store_split   ops.comp -DOP_KV_STORE_SPLIT
+compile_one kv_store_q8      ops.comp -DOP_KV_STORE_Q8
+compile_one kv_store_split_q8 ops.comp -DOP_KV_STORE_SPLIT_Q8
 compile_one swiglu         ops.comp -DOP_SWIGLU
 compile_one add            ops.comp -DOP_ADD
 compile_one argmax         ops.comp -DOP_ARGMAX

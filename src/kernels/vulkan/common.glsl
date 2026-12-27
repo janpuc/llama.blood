@@ -20,8 +20,10 @@ layout(constant_id = 1) const uint FC_HEADS = 1u;
 layout(constant_id = 2) const uint FC_KV_HEADS = 1u;
 layout(constant_id = 3) const uint FC_HEAD_DIM = 64u;
 layout(constant_id = 4) const uint FC_CHUNK = 512u;
+layout(constant_id = 6) const uint FC_KV_Q8 = 0u;
 
 layout(buffer_reference, scalar, buffer_reference_align = 1) buffer BytesBuf  { uint8_t  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer ROI8Buf { int8_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16Buf    { uint16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16Buf    { float16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U32A2     { uint     v[]; };
@@ -29,6 +31,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Buf    { 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer UVec4Buf  { uvec4    v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer ROU32A2   { uint  v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROU32Buf  { uint  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROF32Buf  { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROUVec2Buf{ uvec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROUVec4Buf{ uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer ROVec4Buf{ vec4  v[]; };

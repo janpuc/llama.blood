@@ -17,6 +17,7 @@ pub struct Graph {
     /// GPU time of the last command buffer, in nanoseconds.
     pub last_gpu_ns: u64
     pub sleeping: bool
+    pub kv_q8: bool
     priv path: str
     priv inv_freq_bytes: Vec<u8>
     priv g: Gpu
@@ -72,11 +73,18 @@ pub struct Graph {
 @derive(Copy)
 priv struct RowPipes { shape: Shape, ops: OpsPipes, attn: AttnPipes, tail: AttnTailPipes, mm: MatmulPipes }
 
-priv fn open_row_pipes(g: Gpu, c: Config, rows: u32) -> RowPipes needs { GpuSys } fails { GpuError } {
+priv fn open_row_pipes(g: Gpu, c: Config, rows: u32, kv_q8: bool) -> RowPipes needs { GpuSys } fails { GpuError } {
     let s = Shape { rows: rows, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
     let ops = OpsPipes.open(g, s)?
     if c.split_rope { ops = ops.split_rope() }
-    RowPipes { shape: s, ops: ops, attn: AttnPipes.open(g, s)?, tail: AttnTailPipes.open(g, s)?, mm: MatmulPipes.open(g, s)? }
+    if kv_q8 { ops = ops.with_kv_q8(g, s, c.split_rope)? }
+    RowPipes {
+        shape: s,
+        ops: ops,
+        attn: AttnPipes.open_ex(g, s, kv_q8)?,
+        tail: AttnTailPipes.open_ex(g, s, kv_q8)?,
+        mm: MatmulPipes.open(g, s)?,
+    }
 }
 
 /// What `Graph.debug_forward` returns for `tokens` of length `n`.
@@ -99,12 +107,16 @@ priv fn bytes_f32(b: [u8]) -> Vec<f32> {
 }
 
 pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32) -> Graph needs { GpuSys } fails { GpuError } {
+    Graph.open_ex(g, m, max_prefix, max_tail, max_agents, false)?
+}
+
+pub fn Graph.open_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32, kv_q8: bool) -> Graph needs { GpuSys } fails { GpuError } {
     let c = m.config
     if max_agents == 0 || max_agents > 16 { fail GpuError { message: "max_agents must be 1 to 16, got $max_agents" } }
     let rows = if max_agents > 8 { 16u32 } else if max_agents > 1 { 8u32 } else { 1u32 }
     let cap_p = if max_prefix > 0 { max_prefix } else { 1u32 }
     let cap_t = if max_tail > 0 { max_tail } else { 1u32 }
-    let p = open_row_pipes(g, c, rows)?
+    let p = open_row_pipes(g, c, rows, kv_q8)?
     let s = p.shape
     let mm_pre = MatmulPrePipes.open(g, s)?
 
@@ -141,8 +153,9 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     if tail_elems > 4_294_967_295u64 {
         fail GpuError { message: "tail KV cache exceeds u32 element index limit ($rows rows x $cap_t tail)" }
     }
-    let shared_bytes = 2 * shared_elems
-    let tail_bytes = 2 * tail_elems
+    let slot_bytes = if kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
+    let shared_bytes = l * c.kv_heads.to_u64() * cap_p.to_u64() * slot_bytes
+    let tail_bytes = r * l * c.kv_heads.to_u64() * cap_t.to_u64() * slot_bytes
     let max_parts = (cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
     let gr = Graph {
         config: c,
@@ -152,6 +165,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         prefix_len: 0,
         last_gpu_ns: 0,
         sleeping: false,
+        kv_q8: kv_q8,
         path: "",
         inv_freq_bytes: inv_copy,
         g: g,
@@ -249,8 +263,9 @@ pub fn Graph.wake(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     let f = c.n_ff.to_u64()
     let r = gr.rows.to_u64()
     let nb: u64 = if r > PREFILL_CHUNK.to_u64() { r } else { PREFILL_CHUNK.to_u64() }
-    let shared_bytes = 2 * l * gd * gr.cap_p.to_u64()
-    let tail_bytes = 2 * r * l * gd * gr.cap_t.to_u64()
+    let slot_bytes = if gr.kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
+    let shared_bytes = l * c.kv_heads.to_u64() * gr.cap_p.to_u64() * slot_bytes
+    let tail_bytes = r * l * c.kv_heads.to_u64() * gr.cap_t.to_u64() * slot_bytes
     let max_parts = (gr.cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
 
     let fl: u64 = 0
@@ -346,7 +361,8 @@ priv fn Graph.enc_qk_norm(gr: Graph, e: Enc, ly: Layer, n: u32) needs { GpuSys }
 priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let s = gr.shape
-    let layer_bytes = 2 * c.kv_heads.to_u64() * gr.cap_p.to_u64() * c.head_dim.to_u64()
+    let slot_bytes = if gr.kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
+    let layer_bytes = c.kv_heads.to_u64() * gr.cap_p.to_u64() * slot_bytes
     let a = AttnParams {
         prefix_len: pos0 + n, prefix_cap: gr.cap_p, tail_cap: 0, agent_stride: 0,
         n_prefix_parts: 0, n_parts: 0, scale: 1.0f32 / std.f32.sqrt(c.head_dim.to_f32()), pos0: pos0,
@@ -433,28 +449,27 @@ pub fn Graph.reset(mut gr: Graph) { gr.prefix_len = 0 }
 /// Bytes of K and V for `n` tokens of the shared cache, as `export_block` lays them out.
 pub fn Graph.kv_bytes(gr: Graph, n: u32) -> u64 {
     let c = gr.config
-    n.to_u64() * c.layers.to_u64() * 2 * c.kv_heads.to_u64() * c.head_dim.to_u64() * 2
+    let slot_bytes = if gr.kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
+    n.to_u64() * c.layers.to_u64() * 2 * c.kv_heads.to_u64() * slot_bytes
 }
 
 /// One run of a block: `len` bytes at `off` in shared K (or V when `v`), at `packed` in the block.
 @derive(Copy)
 priv struct KvRun { v: bool, off: u64, packed: u64, len: u64 }
 
-/// The runs of shared tokens `at..at + n`: for each layer, K then V, for each KV head, `n * head_dim`
-/// halves. The shared cache is spaced by its capacity, so a block is one run per layer, cache, and
-/// head there, and contiguous in the packed form.
+/// The runs of shared tokens `at..at + n`: for each layer, K then V, for each KV head, `n` token slots.
 priv fn Graph.block_runs(gr: Graph, at: u32, n: u32) -> Vec<KvRun> {
     let c = gr.config
-    let d = c.head_dim.to_u64()
-    let head_bytes = gr.cap_p.to_u64() * d * 2
+    let slot_bytes = if gr.kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
+    let head_bytes = gr.cap_p.to_u64() * slot_bytes
     let layer_bytes = c.kv_heads.to_u64() * head_bytes
-    let len = n.to_u64() * d * 2
+    let len = n.to_u64() * slot_bytes
     let out: Vec<KvRun> = []
     for li in 0u64..c.layers.to_u64() {
         for v in [false, true] {
             for h in 0u64..c.kv_heads.to_u64() {
                 let packed = out.len() * len
-                out.push(KvRun { v: v, off: li * layer_bytes + h * head_bytes + at.to_u64() * d * 2, packed: packed, len: len })
+                out.push(KvRun { v: v, off: li * layer_bytes + h * head_bytes + at.to_u64() * slot_bytes, packed: packed, len: len })
             }
         }
     }
@@ -490,7 +505,7 @@ pub fn Graph.open_row_sizes(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     let top = gr.rows
     gr.sizes.clear()
     for r in [1u32, 8, 16] {
-        if r <= top { gr.sizes.push(open_row_pipes(gr.g, gr.config, r)?) }
+        if r <= top { gr.sizes.push(open_row_pipes(gr.g, gr.config, r, gr.kv_q8)?) }
     }
 }
 
@@ -560,8 +575,9 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
     let c = gr.config
     let s = gr.shape
     let n = gr.rows
-    let shared_layer = 2 * c.kv_heads.to_u64() * gr.cap_p.to_u64() * c.head_dim.to_u64()
-    let tail_layer = 2 * c.kv_heads.to_u64() * gr.cap_t.to_u64() * c.head_dim.to_u64()
+    let slot_bytes = if gr.kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
+    let shared_layer = c.kv_heads.to_u64() * gr.cap_p.to_u64() * slot_bytes
+    let tail_layer = c.kv_heads.to_u64() * gr.cap_t.to_u64() * slot_bytes
     let parts = (gr.prefix_len + PREFIX_CHUNK - 1) / PREFIX_CHUNK
     let a = AttnParams {
         prefix_len: gr.prefix_len, prefix_cap: gr.cap_p, tail_cap: gr.cap_t,

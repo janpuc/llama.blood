@@ -3,6 +3,7 @@ name: Vulkan Build & Verification
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -44,10 +45,11 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install -q numpy gguf
           .venv/bin/python tests/kernel_cases_v2.py
+          .venv/bin/python tests/test_vulkan_extras.py
 
   docker-publish:
     needs: vulkan-verify
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -56,10 +58,27 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute image tags
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            {
+              echo "tags<<EOF"
+              echo "ghcr.io/${GITHUB_REPOSITORY}:${TAG}"
+              echo "ghcr.io/${GITHUB_REPOSITORY}:vulkan-latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "tags<<EOF"
+              echo "ghcr.io/${GITHUB_REPOSITORY}:vulkan-latest"
+              echo "ghcr.io/${GITHUB_REPOSITORY}:vulkan-sha-${GITHUB_SHA}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:vulkan-latest
-            ghcr.io/${{ github.repository }}:vulkan-sha-${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}

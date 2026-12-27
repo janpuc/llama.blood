@@ -8,10 +8,15 @@ pub const PREFIX_CHUNK: u32 = 512
 pub struct AttnPipes { priv prefix: Pipe, priv merge: Pipe }
 
 pub fn AttnPipes.open(g: Gpu, s: Shape) -> AttnPipes needs { GpuSys } fails { GpuError } {
+    AttnPipes.open_ex(g, s, false)?
+}
+
+pub fn AttnPipes.open_ex(g: Gpu, s: Shape, kv_q8: bool) -> AttnPipes needs { GpuSys } fails { GpuError } {
     // For B=16, dispatch two 8-agent slices along grid.x using the zero-spill B=8 kernel (L2-shared KV).
     let br = if s.rows == 16 { 8u32 } else { s.rows }
     let name = "attn_prefix_b${br}_r${s.heads / s.kv_heads}_d${s.head_dim}"
-    AttnPipes { prefix: g.pipeline(name, s.consts())?, merge: g.pipeline("attn_merge", s.consts())? }
+    let c = [s.rows, s.heads, s.kv_heads, s.head_dim, if kv_q8 { s.chunk | 0x80000000u32 } else { s.chunk }]
+    AttnPipes { prefix: g.pipeline(name, c)?, merge: g.pipeline("attn_merge", s.consts())? }
 }
 
 pub fn AttnPipes.enc_prefix(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At) needs { GpuSys } fails { GpuError } {

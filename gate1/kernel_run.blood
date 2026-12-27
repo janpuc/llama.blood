@@ -77,8 +77,188 @@ priv fn run_qwen(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { 
     dump(vc.buf, w[6].to_u64(), "$dir/vc_out.bin")?
 }
 
+/// Tests Q8 KV cache end-to-end: kv_store_split_q8 + attn_prefill + attn_prefix + attn_tail + attn_merge.
+/// params.bin words: [n_pre, H, G, D, prefix_cap, tail_cap, tail_len]
+priv fn run_kv_q8(dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let w = words(read_bytes("$dir/params.bin")?)
+    if w.len() != 7 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 7" } }
+    let n_pre = w[0]
+    let h = w[1]
+    let g_heads = w[2]
+    let d = w[3]
+    let cap_p = w[4]
+    let cap_t = w[5]
+    let t_len = w[6]
+    let g = bcpp.Gpu.open()?
+    let s = bcpp.Shape { rows: 1u32, heads: h, kv_heads: g_heads, head_dim: d, chunk: bcpp.PREFIX_CHUNK }
+    let ops = bcpp.OpsPipes.open(g, s)?.split_rope().with_kv_q8(g, s, true)?
+    let attn = bcpp.AttnPipes.open_ex(g, s, true)?
+    let tail = bcpp.AttnTailPipes.open_ex(g, s, true)?
+
+    let slot_bytes = (d + 4).to_u64()
+    let shared_bytes = g_heads.to_u64() * cap_p.to_u64() * slot_bytes
+    let tail_bytes = g_heads.to_u64() * cap_t.to_u64() * slot_bytes
+    let inv = load(g, "$dir/inv_freq.bin")?
+    let q_pre = load(g, "$dir/q_pre.bin")?
+    let k_pre = load(g, "$dir/k_pre.bin")?
+    let v_pre = load(g, "$dir/v_pre.bin")?
+    let pos_pre = load(g, "$dir/pos_pre.bin")?
+    let rb_pre = load(g, "$dir/rb_pre.bin")?
+    let q_dec = load(g, "$dir/q_dec.bin")?
+    let k_tail = load(g, "$dir/k_tail.bin")?
+    let v_tail = load(g, "$dir/v_tail.bin")?
+    let pos_tail = load(g, "$dir/pos_tail.bin")?
+    let rb_tail = load(g, "$dir/rb_tail.bin")?
+    let tlen_buf = load(g, "$dir/tail_len.bin")?
+
+    let sk = bcpp.At { buf: g.buffer(shared_bytes)?, off: 0 }
+    let sv = bcpp.At { buf: g.buffer(shared_bytes)?, off: 0 }
+    let tk = bcpp.At { buf: g.buffer(tail_bytes)?, off: 0 }
+    let tv = bcpp.At { buf: g.buffer(tail_bytes)?, off: 0 }
+    let pre_out_bytes = n_pre.to_u64() * h.to_u64() * d.to_u64() * 4
+    let pre_out = bcpp.At { buf: g.buffer(pre_out_bytes)?, off: 0 }
+    let dec_out_bytes = h.to_u64() * d.to_u64() * 4
+    let dec_out = bcpp.At { buf: g.buffer(dec_out_bytes)?, off: 0 }
+    let n_parts = (n_pre + bcpp.PREFIX_CHUNK - 1) / bcpp.PREFIX_CHUNK + 1
+    let part_o = bcpp.At { buf: g.buffer(n_parts.to_u64() * dec_out_bytes)?, off: 0 }
+    let part_ms = bcpp.At { buf: g.buffer(n_parts.to_u64() * h.to_u64() * 8)?, off: 0 }
+
+    let scale = 1.0f32 / std.f32.sqrt(d.to_f32())
+    let a_pre = bcpp.AttnParams {
+        prefix_len: n_pre, prefix_cap: cap_p, tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: 0, n_parts: 0, scale: scale, pos0: 0,
+    }
+    let parts_pre = (n_pre + bcpp.PREFIX_CHUNK - 1) / bcpp.PREFIX_CHUNK
+    let a_dec = bcpp.AttnParams {
+        prefix_len: n_pre, prefix_cap: cap_p, tail_cap: cap_t,
+        agent_stride: g_heads * cap_t * d,
+        n_prefix_parts: parts_pre, n_parts: parts_pre + 1, scale: scale, pos0: 0,
+    }
+
+    let e = g.begin()?
+    ops.enc_kv_store(e, s, k_pre, v_pre, sk, sv, inv, pos_pre, rb_pre, n_pre, cap_p * d)?
+    ops.enc_kv_store(e, s, k_tail, v_tail, tk, tv, inv, pos_tail, rb_tail, t_len, cap_t * d)?
+    e.barrier()?
+    tail.enc_prefill(e, s, a_pre, q_pre, sk, sv, pre_out, n_pre)?
+    attn.enc_prefix(e, s, a_dec, q_dec, sk, sv, part_o, part_ms)?
+    tail.enc_tail(e, s, a_dec, q_dec, tk, tv, part_o, part_ms, tlen_buf)?
+    e.barrier()?
+    attn.enc_merge(e, s, a_dec, part_o, part_ms, dec_out)?
+    finish(e)?
+
+    dump(pre_out.buf, pre_out_bytes, "$dir/prefill_out.bin")?
+    dump(dec_out.buf, dec_out_bytes, "$dir/decode_out.bin")?
+    dump(sk.buf, shared_bytes, "$dir/sk_out.bin")?
+    dump(sv.buf, shared_bytes, "$dir/sv_out.bin")?
+}
+
+/// Tests all 6 BERT / XLM-RoBERTa encoder kernels against NumPy reference.
+/// params.bin words: [n_tokens, n_embd, heads, head_dim, eps_bits]
+priv fn run_bert_kernels(dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let w = words(read_bytes("$dir/params.bin")?)
+    if w.len() != 5 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 5" } }
+    let n = w[0]
+    let n_embd = w[1]
+    let heads = w[2]
+    let head_dim = w[3]
+    let eps_bits = w[4]
+    let g = bcpp.Gpu.open()?
+    let s = bcpp.Shape { rows: 1u32, heads: heads, kv_heads: heads, head_dim: head_dim, chunk: bcpp.PREFIX_CHUNK }
+    let c = s.consts()
+    let p_embed = g.pipeline("bert_embed_add", c)?
+    let p_ln = g.pipeline("layer_norm", c)?
+    let p_add_ln = g.pipeline("add_layer_norm", c)?
+    let p_bias = g.pipeline("add_bias", c)?
+    let p_gelu = g.pipeline("add_bias_gelu", c)?
+    let p_attn = g.pipeline("attn_bidir", c)?
+
+    let bytes = n.to_u64() * n_embd.to_u64() * 4
+    let x = load(g, "$dir/x.bin")?
+    let pos_e = load(g, "$dir/pos_embd.bin")?
+    let tt = load(g, "$dir/tok_types.bin")?
+    let res = load(g, "$dir/res.bin")?
+    let ln_w = load(g, "$dir/ln_w.bin")?
+    let ln_b = load(g, "$dir/ln_b.bin")?
+    let bias = load(g, "$dir/bias.bin")?
+    let q = load(g, "$dir/q.bin")?
+    let k = load(g, "$dir/k.bin")?
+    let v = load(g, "$dir/v.bin")?
+    let x_bias = load(g, "$dir/x_bias.bin")?
+    let x_gelu = load(g, "$dir/x_gelu.bin")?
+
+    let out_ln = bcpp.At { buf: g.buffer(bytes)?, off: 0 }
+    let out_add_ln = bcpp.At { buf: g.buffer(bytes)?, off: 0 }
+    let out_attn = bcpp.At { buf: g.buffer(bytes)?, off: 0 }
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+
+    let e = g.begin()?
+    e.pipe(p_embed)?
+    e.buf(0, x.buf, 0)?; e.buf(1, pos_e.buf, 0)?; e.buf(2, tt.buf, 0)?
+    e.params(3, [n_embd, n])?
+    e.dispatch([(n_embd + 255) / 256, n, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    e.pipe(p_ln)?
+    e.buf(0, x.buf, 0)?; e.buf(1, ln_w.buf, 0)?; e.buf(2, ln_b.buf, 0)?; e.buf(3, out_ln.buf, 0)?
+    e.params(4, [n, n_embd, eps_bits])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+
+    e.pipe(p_add_ln)?
+    e.buf(0, x.buf, 0)?; e.buf(1, res.buf, 0)?; e.buf(2, ln_w.buf, 0)?; e.buf(3, ln_b.buf, 0)?
+    e.buf(4, out_add_ln.buf, 0)?; e.buf(5, bias.buf, 0)?
+    e.params(6, [n, n_embd, eps_bits])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+
+    e.pipe(p_bias)?
+    e.buf(0, x_bias.buf, 0)?; e.buf(1, bias.buf, 0)?
+    e.params(2, [n_embd, n])?
+    e.dispatch([(n_embd + 255) / 256, n, 1u32], [256u32, 1u32, 1u32])?
+
+    e.pipe(p_gelu)?
+    e.buf(0, x_gelu.buf, 0)?; e.buf(1, bias.buf, 0)?
+    e.params(2, [n_embd, n])?
+    e.dispatch([(n_embd + 255) / 256, n, 1u32], [256u32, 1u32, 1u32])?
+
+    e.pipe(p_attn)?
+    e.buf(0, q.buf, 0)?; e.buf(1, k.buf, 0)?; e.buf(2, v.buf, 0)?; e.buf(3, out_attn.buf, 0)?
+    e.params(4, [n, heads, head_dim, scale.to_bits()])?
+    e.dispatch([heads, n, 1u32], [64u32, 1u32, 1u32])?
+    finish(e)?
+
+    dump(x.buf, bytes, "$dir/out_embed.bin")?
+    dump(out_ln.buf, bytes, "$dir/out_ln.bin")?
+    dump(out_add_ln.buf, bytes, "$dir/out_add_ln.bin")?
+    dump(x_bias.buf, bytes, "$dir/out_bias.bin")?
+    dump(x_gelu.buf, bytes, "$dir/out_gelu.bin")?
+    dump(out_attn.buf, bytes, "$dir/out_attn.bin")?
+}
+
+/// Tests SentencePiece Unigram Viterbi tokenizer from a synthetic GGUF header in `dir/head.bin`.
+priv fn run_unigram_tok(dir: str) needs { std.sys.Fs } fails { bcpp.GpuError } {
+    let head = read_bytes("$dir/head.bin")?
+    let tok = bcpp.UnigramTokenizer.from_head(head)?
+    let w = words(read_bytes("$dir/params.bin")?)
+    let max_single = w[0]
+    let max_pair = w[1]
+    let q_bytes = read_bytes("$dir/query.txt")?
+    let d_bytes = read_bytes("$dir/doc.txt")?
+    let q = std.text.from_utf8_slice(q_bytes) catch { _ => fail bcpp.GpuError { message: "bad utf8 query" } }
+    let d = std.text.from_utf8_slice(d_bytes) catch { _ => fail bcpp.GpuError { message: "bad utf8 doc" } }
+    let s_ids = tok.encode_single(q, max_single)
+    let p_ids = tok.encode_pair(q, d, max_pair)
+    let sb: Vec<u8> = []
+    for id in s_ids { sb.push_u32_le(id) }
+    put("$dir/single_out.bin", sb)?
+    let pb: Vec<u8> = []
+    for id in p_ids { pb.push_u32_le(id) }
+    put("$dir/pair_out.bin", pb)?
+}
+
 pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     if name == "rope_q_split" || name == "kv_store_split" || name == "rms_norm_heads" { return run_qwen(name, dir)? }
+    if name == "kv_q8_roundtrip" { return run_kv_q8(dir)? }
+    if name == "bert_kernels" { return run_bert_kernels(dir)? }
+    if name == "unigram_tok" { return run_unigram_tok(dir)? }
     let w = words(read_bytes("$dir/params.bin")?)
     if w.len() != 10 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 10" } }
     let g = bcpp.Gpu.open()?
@@ -132,6 +312,8 @@ pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails {
             if need_w > weight_len { fail bcpp.GpuError { message: "weight buffer too small: $weight_len < $need_w" } }
             if need_x > x_len { fail bcpp.GpuError { message: "input buffer too small: $x_len < $need_x" } }
             // The bindings and the group size of MatmulPrePipes.enc.
+            let tinfo = g.info(7u32).to_u32()
+            let tile = if tinfo > 0 { tinfo } else { 64u32 }
             let p = g.pipeline("mul_mm_pre_q4_0", s.consts())?
             let e = g.begin()?
             e.pipe(p)?
@@ -139,7 +321,7 @@ pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails {
             e.buf(1, x.buf, x.off)?
             e.buf(2, out.buf, out.off)?
             e.params(3, [t.n_in, t.n_out, n, t.row_bytes])?
-            e.dispatch([(t.n_out + 63) / 64, (n + 63) / 64, 1u32], [256u32, 1u32, 1u32])?
+            e.dispatch([(t.n_out + tile - 1) / tile, (n + tile - 1) / tile, 1u32], [256u32, 1u32, 1u32])?
             finish(e)?
         }
         "embed" => {

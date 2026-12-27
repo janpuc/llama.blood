@@ -18,6 +18,7 @@ pub struct OpsPipes {
     priv swiglu: Pipe
     priv add: Pipe
     priv argmax: Pipe
+    priv kv_q8: bool
 }
 
 pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuError } {
@@ -38,7 +39,17 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
         swiglu: g.pipeline("swiglu", c)?,
         add: g.pipeline("add", c)?,
         argmax: g.pipeline("argmax", c)?,
+        kv_q8: false,
     }
+}
+
+/// Switches KV cache writes to per-head symmetric int8 (`head_dim + 4` bytes per token slot).
+pub fn OpsPipes.with_kv_q8(p: OpsPipes, g: Gpu, s: Shape, split: bool) -> OpsPipes needs { GpuSys } fails { GpuError } {
+    let out = p
+    let name = if split { "kv_store_split_q8" } else { "kv_store_q8" }
+    out.kv_store = g.pipeline(name, s.consts())?
+    out.kv_q8 = true
+    out
 }
 
 /// The same pipelines with the rotation layout of Qwen files: `enc_rope_q` and `enc_kv_store`
@@ -105,7 +116,7 @@ pub fn OpsPipes.enc_rope_q(p: OpsPipes, e: Enc, s: Shape, q_in: At, q_out: At, i
 /// Rotates k [n, G*D] by pos, converts k and v to half, and writes row `i`, KV head `g` at
 /// element `row_base[i] + g * head_stride` of the K and V caches.
 pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32) needs { GpuSys } fails { GpuError } {
-    let pairs = s.kv_heads * s.head_dim / 2
+    let gx = if p.kv_q8 { s.kv_heads } else { (s.kv_heads * s.head_dim / 2 + 63) / 64 }
     e.pipe(p.kv_store)?
     e.buf(0, k.buf, k.off)?
     e.buf(1, v.buf, v.off)?
@@ -115,7 +126,7 @@ pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cach
     e.buf(5, pos.buf, pos.off)?
     e.buf(6, row_base.buf, row_base.off)?
     e.params(7, [n, s.kv_heads, s.head_dim, head_stride])?
-    e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
+    e.dispatch([gx, n, 1u32], [64u32, 1u32, 1u32])?
 }
 
 /// out[i] = silu(gate[i]) * up[i] for `count` elements (float4 vectorized).

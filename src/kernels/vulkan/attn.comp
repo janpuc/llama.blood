@@ -65,15 +65,24 @@ void main() {
     }
     barrier();
 
-    uint64_t kv_start = (uint64_t(g) * uint64_t(prefix_cap) + uint64_t(start)) * uint64_t(D_VAL) * 2ul;
+    uint64_t slot_bytes = (FC_KV_Q8 != 0u) ? uint64_t(D_VAL + 4u) : (uint64_t(D_VAL) * 2ul);
+    uint64_t kv_start = (uint64_t(g) * uint64_t(prefix_cap) + uint64_t(start)) * slot_bytes;
     uint64_t k_base = pc.ptr[1] + kv_start;
     uint64_t v_base = pc.ptr[2] + kv_start;
 
     uint n_sg = gl_NumSubgroups;
     for (uint t = 0u; t < n; t++) {
-        uint64_t toff_b = (uint64_t(t) * uint64_t(D_VAL) + uint64_t(tid)) * 2ul;
-        float kv = float(F16Buf(k_base + toff_b).v[0]);
-        float vv = float(F16Buf(v_base + toff_b).v[0]);
+        float kv, vv;
+        if (FC_KV_Q8 != 0u) {
+            uint64_t ks_addr = k_base + uint64_t(t) * slot_bytes;
+            uint64_t vs_addr = v_base + uint64_t(t) * slot_bytes;
+            kv = ROF32Buf(ks_addr).v[0] * float(ROI8Buf(ks_addr + 4ul + uint64_t(tid)).v[0]);
+            vv = ROF32Buf(vs_addr).v[0] * float(ROI8Buf(vs_addr + 4ul + uint64_t(tid)).v[0]);
+        } else {
+            uint64_t toff_b = (uint64_t(t) * uint64_t(D_VAL) + uint64_t(tid)) * 2ul;
+            kv = float(F16Buf(k_base + toff_b).v[0]);
+            vv = float(F16Buf(v_base + toff_b).v[0]);
+        }
 
         for (uint r = 0u; r < M_VAL; r++) {
             float prod = qs[r * D_VAL + tid] * kv;
@@ -186,7 +195,9 @@ void main() {
     uint d = tid % D_VAL;
 
     uint64_t q_base = pc.ptr[0] + uint64_t(row) * uint64_t(D_VAL) * 4ul;
-    uint64_t kv_off = (uint64_t(a) * uint64_t(agent_stride) + uint64_t(g) * uint64_t(tail_cap) * uint64_t(D_VAL)) * 2ul;
+    uint64_t slot_bytes = (FC_KV_Q8 != 0u) ? uint64_t(D_VAL + 4u) : (uint64_t(D_VAL) * 2ul);
+    uint64_t agent_slots = uint64_t(agent_stride / D_VAL);
+    uint64_t kv_off = (uint64_t(a) * agent_slots + uint64_t(g) * uint64_t(tail_cap)) * slot_bytes;
     uint64_t k_base = pc.ptr[1] + kv_off;
     uint64_t v_base = pc.ptr[2] + kv_off;
 
@@ -205,9 +216,20 @@ void main() {
     for (uint step = 0u; step < max_steps; step++) {
         uint t = step * SLICES + slice;
         bool active_t = t < len;
-        uint64_t toff_b = (uint64_t(active_t ? t : 0u) * uint64_t(D_VAL) + uint64_t(d)) * 2ul;
-        float kv = active_t ? float(F16Buf(k_base + toff_b).v[0]) : 0.0;
-        float vv = active_t ? float(F16Buf(v_base + toff_b).v[0]) : 0.0;
+        float kv = 0.0;
+        float vv = 0.0;
+        if (active_t) {
+            if (FC_KV_Q8 != 0u) {
+                uint64_t ks_addr = k_base + uint64_t(t) * slot_bytes;
+                uint64_t vs_addr = v_base + uint64_t(t) * slot_bytes;
+                kv = ROF32Buf(ks_addr).v[0] * float(ROI8Buf(ks_addr + 4ul + uint64_t(d)).v[0]);
+                vv = ROF32Buf(vs_addr).v[0] * float(ROI8Buf(vs_addr + 4ul + uint64_t(d)).v[0]);
+            } else {
+                uint64_t toff_b = (uint64_t(t) * uint64_t(D_VAL) + uint64_t(d)) * 2ul;
+                kv = float(F16Buf(k_base + toff_b).v[0]);
+                vv = float(F16Buf(v_base + toff_b).v[0]);
+            }
+        }
 
         for (uint r = 0u; r < R_VAL; r++) {
             red_buf[tid] = qr[r] * kv;
@@ -315,16 +337,25 @@ void main() {
     }
     barrier();
 
-    uint64_t kv_base = uint64_t(g) * uint64_t(prefix_cap) * uint64_t(D_VAL) * 2ul;
+    uint64_t slot_bytes = (FC_KV_Q8 != 0u) ? uint64_t(D_VAL + 4u) : (uint64_t(D_VAL) * 2ul);
+    uint64_t kv_base = uint64_t(g) * uint64_t(prefix_cap) * slot_bytes;
     uint64_t k_base = pc.ptr[1] + kv_base;
     uint64_t v_base = pc.ptr[2] + kv_base;
 
     uint total_kv = pos0 + q0 + q_cnt;
     uint n_sg = gl_NumSubgroups;
     for (uint t = 0u; t < total_kv; t++) {
-        uint64_t toff_b = (uint64_t(t) * uint64_t(D_VAL) + uint64_t(tid)) * 2ul;
-        float kv = float(F16Buf(k_base + toff_b).v[0]);
-        float vv = float(F16Buf(v_base + toff_b).v[0]);
+        float kv, vv;
+        if (FC_KV_Q8 != 0u) {
+            uint64_t ks_addr = k_base + uint64_t(t) * slot_bytes;
+            uint64_t vs_addr = v_base + uint64_t(t) * slot_bytes;
+            kv = ROF32Buf(ks_addr).v[0] * float(ROI8Buf(ks_addr + 4ul + uint64_t(tid)).v[0]);
+            vv = ROF32Buf(vs_addr).v[0] * float(ROI8Buf(vs_addr + 4ul + uint64_t(tid)).v[0]);
+        } else {
+            uint64_t toff_b = (uint64_t(t) * uint64_t(D_VAL) + uint64_t(tid)) * 2ul;
+            kv = float(F16Buf(k_base + toff_b).v[0]);
+            vv = float(F16Buf(v_base + toff_b).v[0]);
+        }
 
         for (uint r = 0u; r < M_VAL; r++) {
             uint qi = r % QB;
