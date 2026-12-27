@@ -26,6 +26,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16Buf    { 
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16Buf    { float16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U32A2     { uint     v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Buf    { uint     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer UVec4Buf  { uvec4    v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf    { float    v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Vec2Buf   { vec2     v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Vec4Buf  { vec4     v[]; };

@@ -93,6 +93,8 @@ void main() {
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 shared float part[64];
 
+// Fused Post-LN residual + projection bias + LayerNorm:
+// out[row] = LayerNorm(x[row] + r[row] + r_bias, w, b).
 void main() {
     uint row = gl_WorkGroupID.x;
     uint t = gl_LocalInvocationID.x;
@@ -102,12 +104,13 @@ void main() {
     uint64_t row_off = uint64_t(row) * uint64_t(n_embd) * 4ul;
     Vec4Buf xr = Vec4Buf(pc.ptr[0] + row_off);
     Vec4Buf rr = Vec4Buf(pc.ptr[1] + row_off);
+    Vec4Buf rb = Vec4Buf(pc.ptr[5]);
 
     vec4 reg[4];
     float sum = 0.0;
     uint k = 0u;
     for (uint i = t; i < n4; i += 256u, k++) {
-        vec4 v = xr.v[i] + rr.v[i];
+        vec4 v = xr.v[i] + rr.v[i] + rb.v[i];
         if (k < 4u) reg[k] = v;
         sum += v.x + v.y + v.z + v.w;
     }
@@ -126,7 +129,7 @@ void main() {
     float var_sum = 0.0;
     k = 0u;
     for (uint i = t; i < n4; i += 256u, k++) {
-        vec4 d = ((k < 4u) ? reg[k] : (xr.v[i] + rr.v[i])) - vec4(mean);
+        vec4 d = ((k < 4u) ? reg[k] : (xr.v[i] + rr.v[i] + rb.v[i])) - vec4(mean);
         var_sum += dot(d, d);
     }
     var_sum = subgroupAdd(var_sum);
@@ -146,7 +149,7 @@ void main() {
     Vec4Buf o = Vec4Buf(pc.ptr[4] + row_off);
     k = 0u;
     for (uint i = t; i < n4; i += 256u, k++) {
-        vec4 v = (k < 4u) ? reg[k] : (xr.v[i] + rr.v[i]);
+        vec4 v = (k < 4u) ? reg[k] : (xr.v[i] + rr.v[i] + rb.v[i]);
         o.v[i] = (v - vec4(mean)) * inv * wr.v[i] + br.v[i];
     }
 }

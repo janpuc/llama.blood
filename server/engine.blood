@@ -63,6 +63,10 @@ pub struct Engine {
     pub kv_saved: u64
     /// The cache was asked for this group's blocks already.
     pub kv_probed: bool
+    /// Idle sleep timeout in seconds (0 = disabled).
+    pub sleep_idle_s: u32 = 0
+    /// Wall clock seconds of last active inference.
+    pub last_active_s: i64 = 0
 }
 
 /// What a decode step feeds one row.

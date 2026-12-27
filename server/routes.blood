@@ -74,20 +74,48 @@ priv fn ask(en: Engine, route: u32, body: [u8]) -> Ask fails { Refused } {
     if route == R_CHAT { openai_ask(en.host, v, clock)? } else { anthropic_ask(en.host, v, clock, route == R_COUNT)? }
 }
 
-priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome {
+priv fn maybe_sleep(mut en: Engine, now_s: i64) needs { bcpp.GpuSys, std.sys.Stdio } {
+    if en.count(Phase.Running) > 0 || en.count(Phase.Waiting) > 0 {
+        en.last_active_s = now_s
+        return
+    }
+    if en.sleep_idle_s > 0 && !en.gr.sleeping && en.last_active_s > 0 && now_s - en.last_active_s >= en.sleep_idle_s.to_i64() {
+        en.gr.sleep()
+        en.shared.clear()
+        std.sys.Stdio.eprintln("llama-blood-server: ${en.host.model} sleeping after ${en.sleep_idle_s}s idle")
+    }
+}
+
+priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome needs { bcpp.GpuSys, std.sys.Stdio } {
     let origin = req.header("origin")
     let route = meta.route_id
     let reply = match route {
-        R_HEALTH => json(200, "{\"status\":\"ok\",\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps}}")
-        R_PROPS => json(200, "{\"is_sleeping\":false,\"model_alias\":${quote(en.host.model)},\"default_generation_settings\":{\"n_ctx\":${en.host.ctx}}}")
-        R_METRICS => http.Response.text(200, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing ${en.count(Phase.Running)}\n# TYPE llamacpp:requests_deferred gauge\nllamacpp:requests_deferred ${en.count(Phase.Waiting)}\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total ${en.steps}\n").with_content_type("text/plain; version=0.0.4")
-        R_MODELS => json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        R_HEALTH => {
+            maybe_sleep(mut en, created)
+            json(200, "{\"status\":\"ok\",\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps}}")
+        }
+        R_PROPS => {
+            maybe_sleep(mut en, created)
+            json(200, "{\"is_sleeping\":${en.gr.sleeping},\"model_alias\":${quote(en.host.model)},\"default_generation_settings\":{\"n_ctx\":${en.host.ctx}}}")
+        }
+        R_METRICS => {
+            maybe_sleep(mut en, created)
+            http.Response.text(200, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing ${en.count(Phase.Running)}\n# TYPE llamacpp:requests_deferred gauge\nllamacpp:requests_deferred ${en.count(Phase.Waiting)}\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total ${en.steps}\n").with_content_type("text/plain; version=0.0.4")
+        }
+        R_MODELS => {
+            maybe_sleep(mut en, created)
+            json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        }
         r if r >= R_PREFLIGHT && r < R_PREFLIGHT + PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
         R_CHAT | R_MESSAGES | R_COUNT => try {
             let a = ask(en, route, req.body_bytes())?
             if route == R_COUNT {
                 json(200, "{\"input_tokens\":${a.prompt.len()}}")
             } else {
+                en.last_active_s = created
+                if en.gr.sleeping {
+                    en.gr.wake() catch { bcpp.GpuError { message } => fail Refused { status: 500, message: message } }
+                }
                 let stream = a.stream
                 en.add(meta.request_id, api_of(route), move a, created)?
                 return http.Outcome.Pull { head: stream_head(stream, origin), flight: http.FlightId.new(meta.request_id) }

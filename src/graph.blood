@@ -16,6 +16,9 @@ pub struct Graph {
     pub prefix_len: u32
     /// GPU time of the last command buffer, in nanoseconds.
     pub last_gpu_ns: u64
+    pub sleeping: bool
+    priv path: str
+    priv inv_freq_bytes: Vec<u8>
     priv g: Gpu
     priv w: Buf
     priv layers: Vec<Layer>
@@ -121,6 +124,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     }
     let inv_freq = g.buffer(half * 4)?
     inv_freq.write(0, inv)?
+    let inv_copy = inv.clone()
 
     let l = c.layers.to_u64()
     let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
@@ -147,6 +151,9 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         max_agents: max_agents,
         prefix_len: 0,
         last_gpu_ns: 0,
+        sleeping: false,
+        path: "",
+        inv_freq_bytes: inv_copy,
         g: g,
         w: m.buf,
         layers: m.weights.layers.clone(),
@@ -194,6 +201,87 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         gr.k, gr.v, gr.att, gr.o, gr.gate, gr.up, gr.act, gr.logits, gr.part_o, gr.part_ms,
         gr.tokens, gr.pos, gr.row_base, gr.tail_len, gr.argmax])?
     gr
+}
+
+/// Records the model file path so `sleep` and `wake` can release and re-map GPU buffers.
+pub fn Graph.set_sleep_path(mut gr: Graph, path: str) { gr.path = path.clone() }
+
+/// Releases all GPU buffers (weights, KV caches, scratch) while keeping compiled pipelines warm.
+pub fn Graph.sleep(mut gr: Graph) needs { GpuSys } {
+    if gr.sleeping || gr.path.is_empty() { return }
+    gr.w.release()
+    gr.inv_freq.release()
+    gr.shared_k.release()
+    gr.shared_v.release()
+    gr.tail_k.release()
+    gr.tail_v.release()
+    gr.x.release()
+    gr.xn.release()
+    gr.q.release()
+    gr.qr.release()
+    gr.k.release()
+    gr.v.release()
+    gr.att.release()
+    gr.o.release()
+    gr.gate.release()
+    gr.up.release()
+    gr.act.release()
+    gr.logits.release()
+    gr.part_o.release()
+    gr.part_ms.release()
+    gr.tokens.release()
+    gr.pos.release()
+    gr.row_base.release()
+    gr.tail_len.release()
+    gr.argmax.release()
+    gr.prefix_len = 0
+    gr.sleeping = true
+}
+
+/// Re-maps model weights and re-allocates KV and scratch buffers after idle sleep.
+pub fn Graph.wake(mut gr: Graph) needs { GpuSys } fails { GpuError } {
+    if !gr.sleeping { return }
+    let c = gr.config
+    let l = c.layers.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let e = c.n_embd.to_u64()
+    let f = c.n_ff.to_u64()
+    let r = gr.rows.to_u64()
+    let nb: u64 = if r > PREFILL_CHUNK.to_u64() { r } else { PREFILL_CHUNK.to_u64() }
+    let shared_bytes = 2 * l * gd * gr.cap_p.to_u64()
+    let tail_bytes = 2 * r * l * gd * gr.cap_t.to_u64()
+    let max_parts = (gr.cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
+
+    let fl: u64 = 0
+    gr.w = gr.g.map_file(gr.path.clone(), mut fl)?
+    gr.inv_freq = gr.g.buffer(gr.inv_freq_bytes.len())?
+    gr.inv_freq.write(0, gr.inv_freq_bytes)?
+    gr.shared_k = gr.g.buffer(shared_bytes)?
+    gr.shared_v = gr.g.buffer(shared_bytes)?
+    gr.tail_k = gr.g.buffer(tail_bytes)?
+    gr.tail_v = gr.g.buffer(tail_bytes)?
+    gr.x = gr.g.buffer(nb * e * 4)?
+    gr.xn = gr.g.buffer(nb * e * 4)?
+    gr.q = gr.g.buffer(nb * hd * 4)?
+    gr.qr = gr.g.buffer(nb * hd * 4)?
+    gr.k = gr.g.buffer(nb * gd * 4)?
+    gr.v = gr.g.buffer(nb * gd * 4)?
+    gr.att = gr.g.buffer(nb * hd * 4)?
+    gr.o = gr.g.buffer(nb * e * 4)?
+    gr.gate = gr.g.buffer(nb * f * 4)?
+    gr.up = gr.g.buffer(nb * f * 4)?
+    gr.act = gr.g.buffer(nb * f * 4)?
+    gr.logits = gr.g.buffer(r * c.n_vocab.to_u64() * 4)?
+    gr.part_o = gr.g.buffer(max_parts * r * hd * 4)?
+    gr.part_ms = gr.g.buffer(max_parts * r * c.heads.to_u64() * 8)?
+    gr.tokens = gr.g.buffer(nb * 4)?
+    gr.pos = gr.g.buffer(nb * 4)?
+    gr.row_base = gr.g.buffer(nb * 4)?
+    gr.tail_len = gr.g.buffer(r * 4)?
+    gr.argmax = gr.g.buffer(r * 4)?
+    gr.prefix_len = 0
+    gr.sleeping = false
 }
 
 /// Writes `vals` as u32 words at the start of `b`, through the reused host buffer.

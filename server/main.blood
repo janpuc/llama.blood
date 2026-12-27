@@ -138,7 +138,8 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
 }
 
 priv fn serve_bert(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
-    let en = BertEngine.open(f.model, f.ctx, f.ubatch, f.alias)?
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let en = BertEngine.open(f.model, f.ctx, f.ubatch, f.alias, f.sleep_idle_s, now_s)?
     let mode = if en.gr.config.has_cls_head { "rerank+embed" } else { "embed" }
     let about = "${en.model_name} (bert $mode), context ${en.gr.max_tokens}"
     let state = std.sync.Shared.new_mutex<BertEngine>(move en)
@@ -167,6 +168,9 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
     let en = Engine.open(f.model, f.ctx, f.tail, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
     if !f.alias.is_empty() { en.host.model = f.alias.clone() }
+    en.gr.set_sleep_path(f.model.clone())
+    en.sleep_idle_s = f.sleep_idle_s
+    en.last_active_s = std.sys.Clock.wall().ns / 1_000_000_000
     let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once"
     let state = std.sync.Shared.new_mutex<Engine>(move en)
     defer std.sync.Shared.release_mutex<Engine>(move state)

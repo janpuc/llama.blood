@@ -135,6 +135,7 @@ typedef struct {
     PFN_vkFreeCommandBuffers FreeCommandBuffers;
     PFN_vkBeginCommandBuffer BeginCommandBuffer;
     PFN_vkEndCommandBuffer EndCommandBuffer;
+    PFN_vkResetCommandBuffer ResetCommandBuffer;
     PFN_vkCmdBindPipeline CmdBindPipeline;
     PFN_vkCmdPushConstants CmdPushConstants;
     PFN_vkCmdDispatch CmdDispatch;
@@ -144,6 +145,7 @@ typedef struct {
     PFN_vkCreateFence CreateFence;
     PFN_vkDestroyFence DestroyFence;
     PFN_vkWaitForFences WaitForFences;
+    PFN_vkResetFences ResetFences;
     PFN_vkQueueSubmit QueueSubmit;
     PFN_vkQueueWaitIdle QueueWaitIdle;
     PFN_vkCreateQueryPool CreateQueryPool;
@@ -157,6 +159,9 @@ typedef struct {
     uint32_t kind;
     bc_dev *dev;
     uint64_t epoch_ns;
+    VkCommandBuffer cached_cmd;
+    VkFence cached_fence;
+    bool cache_busy;
 } bc_queue;
 
 typedef struct {
@@ -167,9 +172,11 @@ typedef struct {
     uint64_t bda;
     uint64_t len;
     uint8_t *mapped;     // persistent host pointer if HOST_VISIBLE
-    uint8_t *file_map;   // mmap() pointer if created via bc_map_file
+    uint8_t *file_map;   // mmap() pointer if zero-copy imported via bc_map_file
     size_t file_map_len;
     bool is_imported_host;
+    bool is_readonly;
+    uint32_t mem_type;
 } bc_buf;
 
 typedef struct {
@@ -198,6 +205,7 @@ typedef struct {
     uint64_t submit_ns;
     bool submitted;
     bool has_timestamps;
+    bool from_pool;
 } bc_cb;
 
 typedef struct {
@@ -236,16 +244,27 @@ static void bc_lib_unref(bc_lib *l) {
 }
 
 static int32_t bc_find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t type_bits,
-                                VkMemoryPropertyFlags req, VkMemoryPropertyFlags pref) {
-    int32_t fallback = -1;
+                                VkMemoryPropertyFlags req, VkMemoryPropertyFlags pref,
+                                VkMemoryPropertyFlags avoid) {
+    int32_t tier1 = -1; // req | pref, no avoid
+    int32_t tier2 = -1; // req, no avoid
+    int32_t tier3 = -1; // req | pref
+    int32_t tier4 = -1; // req
     for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
         if (!(type_bits & (1u << i))) continue;
         VkMemoryPropertyFlags flags = mp->memoryTypes[i].propertyFlags;
         if ((flags & req) != req) continue;
-        if ((flags & pref) == pref) return (int32_t)i;
-        if (fallback < 0) fallback = (int32_t)i;
+        bool has_pref = (flags & pref) == pref;
+        bool ok_avoid = (flags & avoid) == 0;
+        if (has_pref && ok_avoid && tier1 < 0) tier1 = (int32_t)i;
+        if (ok_avoid && tier2 < 0) tier2 = (int32_t)i;
+        if (has_pref && tier3 < 0) tier3 = (int32_t)i;
+        if (tier4 < 0) tier4 = (int32_t)i;
     }
-    return fallback;
+    if (tier1 >= 0) return tier1;
+    if (tier2 >= 0) return tier2;
+    if (tier3 >= 0) return tier3;
+    return tier4;
 }
 
 static int32_t bc_submit_oneshot(bc_dev *d, VkCommandBuffer cmd) {
@@ -548,6 +567,7 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     LOAD_DEV_FN(d, FreeCommandBuffers);
     LOAD_DEV_FN(d, BeginCommandBuffer);
     LOAD_DEV_FN(d, EndCommandBuffer);
+    LOAD_DEV_FN(d, ResetCommandBuffer);
     LOAD_DEV_FN(d, CmdBindPipeline);
     LOAD_DEV_FN(d, CmdPushConstants);
     LOAD_DEV_FN(d, CmdDispatch);
@@ -557,6 +577,7 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     LOAD_DEV_FN(d, CreateFence);
     LOAD_DEV_FN(d, DestroyFence);
     LOAD_DEV_FN(d, WaitForFences);
+    LOAD_DEV_FN(d, ResetFences);
     LOAD_DEV_FN(d, QueueSubmit);
     LOAD_DEV_FN(d, QueueWaitIdle);
     LOAD_DEV_FN(d, CreateQueryPool);
@@ -600,8 +621,14 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
 
     *out_dev = bc_handle(d);
     *out_queue = bc_handle(q);
-    fprintf(stderr, "llama-blood-vk: %s (wave%u, ext_mem_host=%d)\n",
-            p2.properties.deviceName, d->subgroup_size, d->has_ext_mem_host ? 1 : 0);
+    fprintf(stderr, "llama-blood-vk: %s (wave%u, ext_mem_host=%d, mem_types=%u)\n",
+            p2.properties.deviceName, d->subgroup_size, d->has_ext_mem_host ? 1 : 0, d->mem_props.memoryTypeCount);
+    for (uint32_t i = 0; i < d->mem_props.memoryTypeCount; i++) {
+        uint32_t h = d->mem_props.memoryTypes[i].heapIndex;
+        fprintf(stderr, "llama-blood-vk:   mt[%u] heap=%u (%.0f MiB) flags=0x%x\n",
+                i, h, (double)d->mem_props.memoryHeaps[h].size / 1048576.0,
+                d->mem_props.memoryTypes[i].propertyFlags);
+    }
     return 0;
 }
 
@@ -616,7 +643,8 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
     }
 }
 
-static int32_t bc_alloc_buf(bc_dev *d, uint64_t len, VkMemoryPropertyFlags req, VkMemoryPropertyFlags pref, bc_buf **out) {
+static int32_t bc_alloc_buf(bc_dev *d, uint64_t len, VkMemoryPropertyFlags req,
+                            VkMemoryPropertyFlags pref, VkMemoryPropertyFlags avoid, bc_buf **out) {
     uint64_t alloc_len = len ? len : 16;
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -630,8 +658,20 @@ static int32_t bc_alloc_buf(bc_dev *d, uint64_t len, VkMemoryPropertyFlags req, 
 
     VkMemoryRequirements mr;
     d->GetBufferMemoryRequirements(d->dev, buf, &mr);
-    int32_t mt = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits, req, pref);
-    if (mt < 0) {
+
+    // Ordered candidate memory types:
+    // 1. req | pref without avoid (e.g., DEVICE_LOCAL non-cached)
+    // 2. req without avoid (e.g., Write-Combined GTT, non-snooped full GPU bandwidth)
+    // 3. req (any fallback, e.g., cached GTT / Lavapipe)
+    int32_t cands[3];
+    int n_cands = 0;
+    int32_t m0 = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits, req, pref, avoid);
+    if (m0 >= 0) cands[n_cands++] = m0;
+    int32_t m1 = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits, req, 0, avoid);
+    if (m1 >= 0 && m1 != m0) cands[n_cands++] = m1;
+    int32_t m2 = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits, req, 0, 0);
+    if (m2 >= 0 && m2 != m0 && m2 != m1) cands[n_cands++] = m2;
+    if (n_cands == 0) {
         d->DestroyBuffer(d->dev, buf, NULL);
         return bc_fail("no suitable Vulkan memory type");
     }
@@ -644,17 +684,15 @@ static int32_t bc_alloc_buf(bc_dev *d, uint64_t len, VkMemoryPropertyFlags req, 
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = &afi,
         .allocationSize = mr.size,
-        .memoryTypeIndex = (uint32_t)mt,
     };
     VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkResult r = d->AllocateMemory(d->dev, &mai, NULL, &mem);
-    if (r != VK_SUCCESS && pref != 0) {
-        int32_t mt_fb = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits, req, 0);
-        if (mt_fb >= 0 && mt_fb != mt) {
-            mt = mt_fb;
-            mai.memoryTypeIndex = (uint32_t)mt;
-            r = d->AllocateMemory(d->dev, &mai, NULL, &mem);
-        }
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    int32_t mt = -1;
+    for (int ci = 0; ci < n_cands; ci++) {
+        mt = cands[ci];
+        mai.memoryTypeIndex = (uint32_t)mt;
+        r = d->AllocateMemory(d->dev, &mai, NULL, &mem);
+        if (r == VK_SUCCESS) break;
     }
     if (r != VK_SUCCESS) {
         d->DestroyBuffer(d->dev, buf, NULL);
@@ -695,6 +733,7 @@ static int32_t bc_alloc_buf(bc_dev *d, uint64_t len, VkMemoryPropertyFlags req, 
         .bda = bda,
         .len = len,
         .mapped = (uint8_t *)mapped,
+        .mem_type = (uint32_t)mt,
     };
     atomic_fetch_add(&d->allocated, mr.size);
     *out = b;
@@ -730,8 +769,9 @@ static int32_t bc_try_import_host_map(bc_dev *d, void *m, size_t map_len, uint64
     VkMemoryRequirements mr;
     d->GetBufferMemoryRequirements(d->dev, buf, &mr);
     uint32_t bits = mr.memoryTypeBits & hp.memoryTypeBits;
-    int32_t mt = bc_find_mem_type(&d->mem_props, bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mt < 0) mt = bc_find_mem_type(&d->mem_props, bits, 0, 0);
+    int32_t mt = bc_find_mem_type(&d->mem_props, bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mt < 0) mt = bc_find_mem_type(&d->mem_props, bits, 0, 0, 0);
     if (mt < 0 || mr.size > map_len) {
         d->DestroyBuffer(d->dev, buf, NULL);
         return -1;
@@ -785,6 +825,8 @@ static int32_t bc_try_import_host_map(bc_dev *d, void *m, size_t map_len, uint64
         .file_map = (uint8_t *)m,
         .file_map_len = map_len,
         .is_imported_host = true,
+        .is_readonly = true,
+        .mem_type = (uint32_t)mt,
     };
     atomic_fetch_add(&d->allocated, map_len);
     *out = b;
@@ -824,22 +866,26 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
         return 0;
     }
 
-    // Fallback: allocate GPU-accessible host-visible memory and copy.
+    // Fallback: allocate GPU-accessible host-visible non-cached WC GTT memory and copy,
+    // then immediately unmap the file VMA so we do not hold duplicate host mappings.
     if (bc_alloc_buf(d, map_len,
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &b) != 0) {
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &b) != 0) {
         munmap(m, map_len);
         return -1;
     }
-    b->file_map = (uint8_t *)m;
-    b->file_map_len = map_len;
+    b->is_readonly = true;
     if (b->mapped) {
         memcpy(b->mapped, m, (size_t)st.st_size);
     } else {
+        munmap(m, map_len);
         bc_release(bc_handle(b));
         return bc_fail("mapped buffer could not be host-mapped");
     }
-    fprintf(stderr, "llama-blood-vk: mapped %.1f MiB (copied)\n", (double)st.st_size / 1048576.0);
+    munmap(m, map_len);
+    fprintf(stderr, "llama-blood-vk: mapped %.1f MiB (copied, mt=%u flags=0x%x)\n",
+            (double)st.st_size / 1048576.0, b->mem_type, d->mem_props.memoryTypes[b->mem_type].propertyFlags);
     *out_buf = bc_handle(b);
     *out_file_len = (uint64_t)st.st_size;
     return 0;
@@ -849,10 +895,11 @@ int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
     bc_dev *d = bc_get(dev, BC_DEV);
     if (!d) return bc_fail("not a device");
     bc_buf *b = NULL;
-    // Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (standard on AMD APUs & ReBAR & Lavapipe).
+    // Large buffers (KV caches, activations) avoid CPU-cached snooped GTT for full GPU bandwidth.
+    VkMemoryPropertyFlags avoid = len > 65536 ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0;
     if (bc_alloc_buf(d, len,
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &b) != 0) {
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, avoid, &b) != 0) {
         return -1;
     }
     if (b->mapped && len > 0) {
@@ -866,7 +913,7 @@ int32_t bc_buffer_write(uint64_t buf, uint64_t off, const uint8_t *src, size_t l
     bc_buf *b = bc_get(buf, BC_BUF);
     if (!b) return bc_fail("buffer write without a buffer");
     if (off > b->len || len > b->len - off) return bc_fail("buffer write out of range");
-    if (b->file_map) return bc_fail("a mapped file is read-only");
+    if (b->is_readonly) return bc_fail("a mapped file is read-only");
     if (len == 0) return 0;
     if (!b->mapped) return bc_fail("buffer is not host-visible");
     memcpy(b->mapped + off, src, len);
@@ -892,7 +939,7 @@ int32_t bc_buffer_copy(uint64_t dst, uint64_t doff, uint64_t src, uint64_t soff,
     if (!d || !s) return bc_fail("buffer copy without a buffer");
     if (doff > d->len || len > d->len - doff) return bc_fail("buffer copy out of range of the destination");
     if (soff > s->len || len > s->len - soff) return bc_fail("buffer copy out of range of the source");
-    if (d->file_map) return bc_fail("a mapped file is read-only");
+    if (d->is_readonly) return bc_fail("a mapped file is read-only");
     if (len == 0 || (d == s && doff == soff)) return 0;
     const uint8_t *src_ptr = s->file_map ? s->file_map : s->mapped;
     if (d->mapped && src_ptr) {
@@ -965,7 +1012,7 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
     if (strncmp(s, "attn_prefill_", 13) == 0) { *words_mask = (1u << 4) | (1u << 5); *primary_u = 4; *secondary_u = 5; *req_tx = consts[3]; return consts[3] > 0; }
     if (strcmp(s, "bert_embed_add") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
     if (strcmp(s, "layer_norm") == 0) { *words_mask = 1u << 4; *primary_u = 4; *req_tx = 256; return 1; }
-    if (strcmp(s, "add_layer_norm") == 0) { *words_mask = 1u << 5; *primary_u = 5; *req_tx = 256; return 1; }
+    if (strcmp(s, "add_layer_norm") == 0) { *words_mask = 1u << 6; *primary_u = 6; *req_tx = 256; return 1; }
     if (strcmp(s, "add_bias") == 0 || strcmp(s, "add_bias_gelu") == 0) { *words_mask = 1u << 2; *primary_u = 2; *req_tx = 256; return 1; }
     if (strcmp(s, "attn_bidir") == 0) { *words_mask = 1u << 4; *primary_u = 4; *req_tx = 64; return 1; }
     return 0;
@@ -1088,17 +1135,46 @@ int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
     e->kind = BC_ENC;
     e->cb = c;
 
-    if (bc_alloc_oneshot_cmd(d, &c->cmd) != 0) {
-        free(c); free(e);
-        return -1;
+    bool reused = false;
+    pthread_mutex_lock(&d->queue_lock);
+    if (!q->cache_busy && q->cached_cmd && q->cached_fence) {
+        q->cache_busy = true;
+        c->cmd = q->cached_cmd;
+        c->fence = q->cached_fence;
+        c->from_pool = true;
+        reused = true;
     }
+    pthread_mutex_unlock(&d->queue_lock);
 
-    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VkResult r = d->CreateFence(d->dev, &fci, NULL, &c->fence);
-    if (r != VK_SUCCESS) {
-        bc_free_cmd(d, c->cmd);
-        free(c); free(e);
-        return bc_fail_vk(r, "vkCreateFence");
+    if (reused) {
+        VkResult r = d->ResetFences(d->dev, 1, &c->fence);
+        if (r == VK_SUCCESS) r = d->ResetCommandBuffer(c->cmd, 0);
+        if (r == VK_SUCCESS) {
+            VkCommandBufferBeginInfo bi = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            };
+            r = d->BeginCommandBuffer(c->cmd, &bi);
+        }
+        if (r != VK_SUCCESS) {
+            pthread_mutex_lock(&d->queue_lock);
+            q->cache_busy = false;
+            pthread_mutex_unlock(&d->queue_lock);
+            free(c); free(e);
+            return bc_fail_vk(r, "reset cached cb");
+        }
+    } else {
+        if (bc_alloc_oneshot_cmd(d, &c->cmd) != 0) {
+            free(c); free(e);
+            return -1;
+        }
+        VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        VkResult r = d->CreateFence(d->dev, &fci, NULL, &c->fence);
+        if (r != VK_SUCCESS) {
+            bc_free_cmd(d, c->cmd);
+            free(c); free(e);
+            return bc_fail_vk(r, "vkCreateFence");
+        }
     }
 
     const char *want_ts = getenv("LLAMA_BLOOD_VK_TIMESTAMPS");
@@ -1267,7 +1343,10 @@ void bc_release(uint64_t h) {
             return;
         case BC_QUEUE: {
             bc_queue *q = p;
-            bc_dev_unref(q->dev);
+            bc_dev *d = q->dev;
+            if (q->cached_fence) d->DestroyFence(d->dev, q->cached_fence, NULL);
+            if (q->cached_cmd) bc_free_cmd(d, q->cached_cmd);
+            bc_dev_unref(d);
             break;
         }
         case BC_BUF: {
@@ -1292,10 +1371,27 @@ void bc_release(uint64_t h) {
         }
         case BC_CB: {
             bc_cb *c = p;
-            bc_dev *d = c->queue->dev;
-            if (c->fence) d->DestroyFence(d->dev, c->fence, NULL);
+            bc_queue *q = c->queue;
+            bc_dev *d = q->dev;
             if (c->qpool) d->DestroyQueryPool(d->dev, c->qpool, NULL);
-            if (c->cmd) bc_free_cmd(d, c->cmd);
+            bool parked = false;
+            if (c->cmd && c->fence) {
+                pthread_mutex_lock(&d->queue_lock);
+                if (c->from_pool) {
+                    q->cache_busy = false;
+                    parked = true;
+                } else if (!q->cached_cmd && !q->cached_fence) {
+                    q->cached_cmd = c->cmd;
+                    q->cached_fence = c->fence;
+                    q->cache_busy = false;
+                    parked = true;
+                }
+                pthread_mutex_unlock(&d->queue_lock);
+            }
+            if (!parked) {
+                if (c->fence) d->DestroyFence(d->dev, c->fence, NULL);
+                if (c->cmd) bc_free_cmd(d, c->cmd);
+            }
             break;
         }
         default:

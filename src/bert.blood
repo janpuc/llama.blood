@@ -366,11 +366,16 @@ pub fn BertModel.open(g: Gpu, path: str) -> BertModel needs { GpuSys } fails { G
 pub struct BertGraph {
     pub config: BertConfig
     pub max_tokens: u32
+    pub sleeping: bool
+    priv path: str
     priv g: Gpu
     priv w: Buf
     priv weights: BertWeights
     priv ops: OpsPipes
     priv mm_pre: MatmulPrePipes
+    priv mm_r1: MatmulPipes
+    priv mm_r8: MatmulPipes
+    priv mm_r16: MatmulPipes
     priv p_embed_add: Pipe
     priv p_layer_norm: Pipe
     priv p_add_ln: Pipe
@@ -390,17 +395,23 @@ pub struct BertGraph {
     priv cls_b_cpu: Vec<f32>
 }
 
-pub fn BertGraph.open(g: Gpu, move m: BertModel, max_tokens: u32) -> BertGraph needs { GpuSys } fails { GpuError } {
+pub fn BertGraph.open(g: Gpu, path: str, move m: BertModel, max_tokens: u32) -> BertGraph needs { GpuSys } fails { GpuError } {
     let c = m.config
     let cap = std.num.min(max_tokens, c.context_length)
-    let s = Shape { rows: 1u32, heads: c.heads, kv_heads: c.heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
-    let consts = s.consts()
-    let ops = OpsPipes.open(g, s)?
-    let mm_pre = MatmulPrePipes.open(g, s)?
+    let s1 = Shape { rows: 1u32, heads: c.heads, kv_heads: c.heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let s8 = Shape { rows: 8u32, heads: c.heads, kv_heads: c.heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let s16 = Shape { rows: 16u32, heads: c.heads, kv_heads: c.heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let consts = s1.consts()
+    let ops = OpsPipes.open(g, s1)?
+    let mm_pre = MatmulPrePipes.open(g, s1)?
+    let mm_r1 = MatmulPipes.open(g, s1)?
+    let mm_r8 = MatmulPipes.open(g, s8)?
+    let mm_r16 = MatmulPipes.open(g, s16)?
 
     let e = c.n_embd.to_u64()
     let ff_dim = c.n_ff.to_u64()
-    let n = cap.to_u64()
+    // Allocate at least 16 rows so r8/r16 decode matmuls never touch past the buffer end.
+    let n = std.num.max(cap.to_u64(), 16u64)
 
     // Pre-read tiny classification head vectors to host if reranker model.
     let cls_ow_cpu: Vec<f32> = []
@@ -421,11 +432,16 @@ pub fn BertGraph.open(g: Gpu, move m: BertModel, max_tokens: u32) -> BertGraph n
     BertGraph {
         config: c,
         max_tokens: cap,
+        sleeping: false,
+        path: path.clone(),
         g: g,
         w: m.buf,
         weights: m.weights,
         ops: ops,
         mm_pre: mm_pre,
+        mm_r1: mm_r1,
+        mm_r8: mm_r8,
+        mm_r16: mm_r16,
         p_embed_add: g.pipeline("bert_embed_add", consts)?,
         p_layer_norm: g.pipeline("layer_norm", consts)?,
         p_add_ln: g.pipeline("add_layer_norm", consts)?,
@@ -443,6 +459,54 @@ pub fn BertGraph.open(g: Gpu, move m: BertModel, max_tokens: u32) -> BertGraph n
         cls_out_w_cpu: cls_ow_cpu,
         cls_out_b_cpu: cls_ob_cpu,
         cls_b_cpu: cls_b_cpu,
+    }
+}
+
+/// Releases all GPU buffers (weights + scratch) to drop GTT usage to 0 while keeping pipelines warm.
+pub fn BertGraph.sleep(mut gr: BertGraph) needs { GpuSys } {
+    if gr.sleeping { return }
+    gr.w.release()
+    gr.tokens.release()
+    gr.x.release()
+    gr.xn.release()
+    gr.q.release()
+    gr.k.release()
+    gr.v.release()
+    gr.att.release()
+    gr.ff.release()
+    gr.sleeping = true
+}
+
+/// Re-maps weights and re-allocates scratch buffers after idle sleep.
+pub fn BertGraph.wake(mut gr: BertGraph) needs { GpuSys } fails { GpuError } {
+    if !gr.sleeping { return }
+    let e = gr.config.n_embd.to_u64()
+    let ff_dim = gr.config.n_ff.to_u64()
+    let n = std.num.max(gr.max_tokens.to_u64(), 16u64)
+    let fl: u64 = 0
+    gr.w = gr.g.map_file(gr.path.clone(), mut fl)?
+    gr.tokens = gr.g.buffer(n * 4)?
+    gr.x = gr.g.buffer(n * e * 4)?
+    gr.xn = gr.g.buffer(n * e * 4)?
+    gr.q = gr.g.buffer(n * e * 4)?
+    gr.k = gr.g.buffer(n * e * 4)?
+    gr.v = gr.g.buffer(n * e * 4)?
+    gr.att = gr.g.buffer(n * e * 4)?
+    gr.ff = gr.g.buffer(n * ff_dim * 4)?
+    gr.sleeping = false
+}
+
+/// Picks the fastest quantized matmul kernel for `n_rows`:
+/// register-accumulating r1/r8/r16 for short sequences (zero LDS barriers), tiled prefill for n > 16.
+priv fn BertGraph.mat(gr: BertGraph, e: Enc, t: TensorRef, x: Buf, y: Buf, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if n_rows == 1u32 {
+        gr.mm_r1.enc(e, gr.w, t, at(x, 0), at(y, 0), 1u32)?
+    } else if n_rows <= 8u32 {
+        gr.mm_r8.enc(e, gr.w, t, at(x, 0), at(y, 0), 8u32)?
+    } else if n_rows <= 16u32 {
+        gr.mm_r16.enc(e, gr.w, t, at(x, 0), at(y, 0), 16u32)?
+    } else {
+        mm_pre_any(gr.mm_pre, e, gr.w, t, x, y, n_rows)?
     }
 }
 
@@ -466,8 +530,9 @@ priv fn enc_add_bias(p: Pipe, e: Enc, x: Buf, bias_w: Buf, bias_off: u64, cols: 
     e.dispatch([(cols + 255u32) / 256u32, rows, 1u32], [256u32, 1u32, 1u32])?
 }
 
-/// Runs the 24-layer XLM-RoBERTa encoder on `ids` and leaves final hidden states in `gr.x` (`[n, n_embd]`).
-priv fn BertGraph.forward_hidden(gr: BertGraph, ids: [u32]) needs { GpuSys } fails { GpuError } {
+/// Runs the 24-layer XLM-RoBERTa encoder on `ids`. When `run_cls` is true, also runs `cls.weight`
+/// on row 0 in the same Vulkan command buffer and leaves the result in `gr.xn[0..n_embd]`.
+priv fn BertGraph.forward_hidden(gr: BertGraph, ids: [u32], run_cls: bool) needs { GpuSys } fails { GpuError } {
     let n = ids.len().to_u32()
     if n == 0 || n > gr.max_tokens {
         fail GpuError { message: "BERT sequence length $n out of range 1..${gr.max_tokens}" }
@@ -501,11 +566,11 @@ priv fn BertGraph.forward_hidden(gr: BertGraph, ids: [u32]) needs { GpuSys } fai
     e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
     e.barrier()?
 
-    // 2. 24 Transformer encoder blocks (Post-LN).
+    // 2. 24 Transformer encoder blocks (Post-LN, fused output-bias + residual + LayerNorm).
     for l in wt.layers {
-        mm_pre_any(gr.mm_pre, e, w, l.attn_q, gr.x, gr.q, n)?
-        mm_pre_any(gr.mm_pre, e, w, l.attn_k, gr.x, gr.k, n)?
-        mm_pre_any(gr.mm_pre, e, w, l.attn_v, gr.x, gr.v, n)?
+        gr.mat(e, l.attn_q, gr.x, gr.q, n)?
+        gr.mat(e, l.attn_k, gr.x, gr.k, n)?
+        gr.mat(e, l.attn_v, gr.x, gr.v, n)?
         e.barrier()?
         enc_add_bias(gr.p_add_bias, e, gr.q, w, l.attn_q_bias.off, c.n_embd, n)?
         enc_add_bias(gr.p_add_bias, e, gr.k, w, l.attn_k_bias.off, c.n_embd, n)?
@@ -521,42 +586,44 @@ priv fn BertGraph.forward_hidden(gr: BertGraph, ids: [u32]) needs { GpuSys } fai
         e.dispatch([c.heads, n, 1u32], [64u32, 1u32, 1u32])?
         e.barrier()?
 
-        mm_pre_any(gr.mm_pre, e, w, l.attn_output, gr.att, gr.xn, n)?
-        e.barrier()?
-        enc_add_bias(gr.p_add_bias, e, gr.xn, w, l.attn_output_bias.off, c.n_embd, n)?
+        gr.mat(e, l.attn_output, gr.att, gr.xn, n)?
         e.barrier()?
 
-        // Post-LN: q = LayerNorm(x + attn_out)
+        // Fused Post-LN: q = LayerNorm(x + attn_out + attn_out_bias)
         e.pipe(gr.p_add_ln)?
         e.buf(0, gr.x, 0)?
         e.buf(1, gr.xn, 0)?
         e.buf(2, w, l.attn_output_norm.off)?
         e.buf(3, w, l.attn_output_norm_bias.off)?
         e.buf(4, gr.q, 0)?
-        e.params(5, [n, c.n_embd, c.norm_eps.to_bits()])?
+        e.buf(5, w, l.attn_output_bias.off)?
+        e.params(6, [n, c.n_embd, c.norm_eps.to_bits()])?
         e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
         e.barrier()?
 
-        // FFN: ff = GELU(q @ ffn_up^T + bias); xn = ff @ ffn_down^T + bias
-        mm_pre_any(gr.mm_pre, e, w, l.ffn_up, gr.q, gr.ff, n)?
+        // FFN: ff = GELU(q @ ffn_up^T + bias), then fused LayerNorm(q + ffn_down + bias)
+        gr.mat(e, l.ffn_up, gr.q, gr.ff, n)?
         e.barrier()?
         enc_add_bias(gr.p_add_bias_gelu, e, gr.ff, w, l.ffn_up_bias.off, c.n_ff, n)?
         e.barrier()?
-        mm_pre_any(gr.mm_pre, e, w, l.ffn_down, gr.ff, gr.xn, n)?
-        e.barrier()?
-        enc_add_bias(gr.p_add_bias, e, gr.xn, w, l.ffn_down_bias.off, c.n_embd, n)?
+        gr.mat(e, l.ffn_down, gr.ff, gr.xn, n)?
         e.barrier()?
 
-        // Post-LN: x = LayerNorm(q + ffn_out)
+        // Fused Post-LN: x = LayerNorm(q + ffn_out + ffn_down_bias)
         e.pipe(gr.p_add_ln)?
         e.buf(0, gr.q, 0)?
         e.buf(1, gr.xn, 0)?
         e.buf(2, w, l.layer_output_norm.off)?
         e.buf(3, w, l.layer_output_norm_bias.off)?
         e.buf(4, gr.x, 0)?
-        e.params(5, [n, c.n_embd, c.norm_eps.to_bits()])?
+        e.buf(5, w, l.ffn_down_bias.off)?
+        e.params(6, [n, c.n_embd, c.norm_eps.to_bits()])?
         e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
         e.barrier()?
+    }
+
+    if run_cls {
+        gr.mat(e, wt.cls_weight, gr.x, gr.xn, 1u32)?
     }
 
     e.submit()?
@@ -564,8 +631,9 @@ priv fn BertGraph.forward_hidden(gr: BertGraph, ids: [u32]) needs { GpuSys } fai
 }
 
 /// Computes the L2-normalized CLS embedding vector for `ids`.
-pub fn BertGraph.embed(gr: BertGraph, ids: [u32]) -> Vec<f32> needs { GpuSys } fails { GpuError } {
-    gr.forward_hidden(ids)?
+pub fn BertGraph.embed(mut gr: BertGraph, ids: [u32]) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    gr.wake()?
+    gr.forward_hidden(ids, false)?
     let e = gr.config.n_embd.to_u64()
     let raw: Vec<u8> = Vec.filled(e * 4, 0u8)
     gr.x.read(0, mut raw)?
@@ -579,16 +647,12 @@ pub fn BertGraph.embed(gr: BertGraph, ids: [u32]) -> Vec<f32> needs { GpuSys } f
 }
 
 /// Computes the scalar cross-encoder relevance logit for `ids` (`<s> query </s></s> doc </s>`).
-pub fn BertGraph.rerank(gr: BertGraph, ids: [u32]) -> f32 needs { GpuSys } fails { GpuError } {
+pub fn BertGraph.rerank(mut gr: BertGraph, ids: [u32]) -> f32 needs { GpuSys } fails { GpuError } {
     if !gr.config.has_cls_head {
         fail GpuError { message: "this BERT model has no cls.weight reranker head" }
     }
-    gr.forward_hidden(ids)?
-    let e = gr.g.begin()?
-    // Run cls.weight on CLS row 0 -> gr.xn[0..n_embd]
-    gr.mm_pre.enc(e, gr.w, gr.weights.cls_weight, at(gr.x, 0), at(gr.xn, 0), 1u32)?
-    e.submit()?
-    let _ = e.wait()?
+    gr.wake()?
+    gr.forward_hidden(ids, true)?
 
     let dim = gr.config.n_embd.to_u64()
     let raw: Vec<u8> = Vec.filled(dim * 4, 0u8)

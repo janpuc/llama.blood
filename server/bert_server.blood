@@ -16,17 +16,19 @@ pub struct BertEngine {
     pub gr: bcpp.BertGraph
     pub requests: u64
     pub tokens: u64
+    pub sleep_idle_s: u32
+    pub last_active_s: i64
 }
 
-pub fn BertEngine.open(path: str, ctx: u32, ubatch: u32, alias: str) -> BertEngine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+pub fn BertEngine.open(path: str, ctx: u32, ubatch: u32, alias: str, sleep_idle_s: u32, now_s: i64) -> BertEngine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     let g = bcpp.Gpu.open()?
-    let m = bcpp.BertModel.open(g, path)?
+    let m = bcpp.BertModel.open(g, path.clone())?
     let tok = bcpp.UnigramTokenizer.from_head(m.head)?
     let max_toks = if ctx > 0 && ctx <= m.config.context_length { ctx } else { m.config.context_length }
     if ubatch > 0 && ubatch < max_toks { max_toks = ubatch }
-    let gr = bcpp.BertGraph.open(g, move m, max_toks)?
+    let gr = bcpp.BertGraph.open(g, path.clone(), move m, max_toks)?
     let name = if !alias.is_empty() { alias.clone() } else { model_name(path) }
-    BertEngine { model_name: name, tok: move tok, gr: move gr, requests: 0, tokens: 0 }
+    BertEngine { model_name: name, tok: move tok, gr: move gr, requests: 0, tokens: 0, sleep_idle_s: sleep_idle_s, last_active_s: now_s }
 }
 
 priv fn extract_inputs(v: std.json.Value) -> Vec<str> fails { Refused } {
@@ -109,20 +111,41 @@ priv fn handle_rerank(mut en: BertEngine, body: [u8]) -> str needs { bcpp.GpuSys
     out
 }
 
-priv fn bert_answer(mut en: BertEngine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome needs { bcpp.GpuSys } {
+priv fn bert_maybe_sleep(mut en: BertEngine, now_s: i64) needs { bcpp.GpuSys, std.sys.Stdio } {
+    if en.sleep_idle_s > 0 && !en.gr.sleeping && en.last_active_s > 0 && now_s - en.last_active_s >= en.sleep_idle_s.to_i64() {
+        en.gr.sleep()
+        std.sys.Stdio.eprintln("llama-blood-server: ${en.model_name} sleeping after ${en.sleep_idle_s}s idle")
+    }
+}
+
+priv fn bert_answer(mut en: BertEngine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome needs { bcpp.GpuSys, std.sys.Stdio } {
     let origin = req.header("origin")
     let route = meta.route_id
     let reply = match route {
-        RB_HEALTH => json(200, "{\"status\":\"ok\"}")
-        RB_PROPS => json(200, "{\"is_sleeping\":false,\"model_alias\":${quote(en.model_name)},\"default_generation_settings\":{\"n_ctx\":${en.gr.max_tokens}}}")
-        RB_METRICS => http.Response.text(200, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing 0\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total ${en.tokens}\n").with_content_type("text/plain; version=0.0.4")
-        RB_MODELS => json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.model_name)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        RB_HEALTH => {
+            bert_maybe_sleep(mut en, created)
+            json(200, "{\"status\":\"ok\"}")
+        }
+        RB_PROPS => {
+            bert_maybe_sleep(mut en, created)
+            json(200, "{\"is_sleeping\":${en.gr.sleeping},\"model_alias\":${quote(en.model_name)},\"default_generation_settings\":{\"n_ctx\":${en.gr.max_tokens}}}")
+        }
+        RB_METRICS => {
+            bert_maybe_sleep(mut en, created)
+            http.Response.text(200, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing 0\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total ${en.tokens}\n").with_content_type("text/plain; version=0.0.4")
+        }
+        RB_MODELS => {
+            bert_maybe_sleep(mut en, created)
+            json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.model_name)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        }
         RB_EMBED => try {
+            en.last_active_s = created
             json(200, handle_embed(mut en, req.body_bytes())?)
         } catch {
             r => refusal(R_CHAT, r)
         }
         RB_RERANK | RB_RERANKING => try {
+            en.last_active_s = created
             json(200, handle_rerank(mut en, req.body_bytes())?)
         } catch {
             r => refusal(R_CHAT, r)
@@ -132,7 +155,7 @@ priv fn bert_answer(mut en: BertEngine, meta: http.RequestMeta, req: http.Reques
     http.Outcome.Reply(cors(move reply, origin))
 }
 
-pub layer BertServer(state: std.sync.Shared<std.sync.Mutex<BertEngine>>, access: Access): http.Exchange needs { bcpp.GpuSys, std.sys.Clock } {
+pub layer BertServer(state: std.sync.Shared<std.sync.Mutex<BertEngine>>, access: Access): http.Exchange needs { bcpp.GpuSys, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", RB_HEALTH)?
         b.add(.Get, "/props", RB_PROPS)?
