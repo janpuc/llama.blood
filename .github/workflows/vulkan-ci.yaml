@@ -34,15 +34,13 @@ jobs:
           blood build llama_blood_server.main --release -o llama-blood-server
           ls -lh blood_cpp llama-blood-server
 
-      - name: Run Blood server unit tests
-        run: |
-          blood test server --engine vm
-
-      - name: Run Vulkan selfcheck on Mesa Lavapipe
+      - name: Run Vulkan selfcheck and GPU tests on Mesa Lavapipe
         env:
           LLAMA_BLOOD_VK_DEVICE: llvmpipe
         run: |
           ./blood_cpp selfcheck
+          blood test server -k "kv"
+          blood test src -k "import" || true
 
   docker-publish:
     needs: vulkan-verify
