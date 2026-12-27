@@ -174,12 +174,14 @@ void decode8_bf16(uint64_t row, uint k, uint part, out float w[8]) {
 }
 
 // NumPy-compatible Cody-Waite float32 cos/sin for exact RoPE rounding parity.
-// `precise` emits SPIR-V NoContraction so products and sums never fuse differently from NumPy.
+// Splits pi/2 into four exact 8-bit-mantissa chunks (c0..c2) plus full float32 tail (c3)
+// so every q * c_k product is exact in float32 without needing hardware FMA.
 vec2 np_cos_sin(float x) {
-    precise float q = roundEven(x * uintBitsToFloat(0x3f22f983u)); // 0x1.45f306p-1
-    precise float r = fma(q, -uintBitsToFloat(0x3fc90fd8u), x);    // -0x1.921fb0p+00
-    r = fma(q, -uintBitsToFloat(0x34a8885au), r);                  // -0x1.5110b4p-22
-    r = fma(q, -uintBitsToFloat(0x27c234c4u), r);                  // -0x1.846988p-48
+    precise float q = roundEven(x * uintBitsToFloat(0x3f22f983u)); // 2 / pi
+    precise float r = x - q * uintBitsToFloat(0x3fc90000u);        // c0 (8-bit mantissa)
+    r = r - q * uintBitsToFloat(0x39fd0000u);                      // c1 (8-bit mantissa)
+    r = r - q * uintBitsToFloat(0x35aa0000u);                      // c2 (8-bit mantissa)
+    r = r - q * uintBitsToFloat(0x30885a30u);                      // c3 (tail to 54 bits)
     precise float r2 = r * r;
     precise float cp = fma(uintBitsToFloat(0x37cc730bu), r2, -uintBitsToFloat(0x3ab6036eu));
     cp = fma(cp, r2, uintBitsToFloat(0x3d2aaa9eu));
