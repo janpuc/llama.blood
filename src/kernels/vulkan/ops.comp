@@ -1,0 +1,285 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Small kernels: embed_*, rms_norm, add_rms_norm, rope_q[_split], kv_store[_split], swiglu, add, argmax.
+// Compiled once per OP_* define via tools/build_vulkan.sh.
+
+#if defined(OP_EMBED_Q4_0) || defined(OP_EMBED_Q4_K) || defined(OP_EMBED_Q6_K) || \
+    defined(OP_EMBED_Q8_0) || defined(OP_EMBED_F16)  || defined(OP_EMBED_BF16)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    uint n = pc.u[0];
+    uint n_rows = pc.u[1];
+    uint row_bytes = pc.u[2];
+    if (j >= n || row >= n_rows) return;
+    uint tok = U32Buf(pc.ptr[0]).v[row];
+    uint64_t r = pc.ptr[1] + uint64_t(tok) * uint64_t(row_bytes);
+    float val = 0.0;
+#if defined(OP_EMBED_Q6_K)
+    uint64_t b = r + uint64_t(j / 256u) * 210ul;
+    uint k = j % 256u;
+    uint h = k / 128u;
+    uint rem = k % 128u;
+    uint quad = rem / 32u;
+    uint idx = rem % 32u;
+    uint64_t lo = b + uint64_t(64u * h);
+    uint64_t hi = b + 128ul + uint64_t(32u * h);
+    uint l = load_u8(lo + uint64_t(idx + (quad & 1u) * 32u));
+    uint low = (quad < 2u) ? (l & 15u) : (l >> 4u);
+    uint v = low | (((load_u8(hi + uint64_t(idx)) >> (2u * quad)) & 3u) << 4u);
+    float d = load_f16(b + 208ul);
+    float sc = float(load_i8(b + 192ul + uint64_t(k / 16u)));
+    val = d * sc * (float(v) - 32.0);
+#elif defined(OP_EMBED_Q4_0)
+    uint64_t b = r + uint64_t(j / 32u) * 18ul;
+    uint i = j % 32u;
+    uint q = (load_u8(b + 2ul + uint64_t(i % 16u)) >> (4u * (i / 16u))) & 15u;
+    val = load_f16(b) * (float(q) - 8.0);
+#elif defined(OP_EMBED_Q8_0)
+    uint64_t b = r + uint64_t(j / 32u) * 34ul;
+    val = load_f16(b) * float(load_i8(b + 2ul + uint64_t(j % 32u)));
+#elif defined(OP_EMBED_Q4_K)
+    uint64_t b = r + uint64_t(j / 256u) * 144ul;
+    uint64_t sc = b + 4ul;
+    uint k = j % 256u;
+    uint s = k / 32u;
+    uint ls = s < 4u ? (load_u8(sc + uint64_t(s)) & 63u)
+                     : ((load_u8(sc + uint64_t(s + 4u)) & 15u) | ((load_u8(sc + uint64_t(s - 4u)) >> 6u) << 4u));
+    uint lm = s < 4u ? (load_u8(sc + uint64_t(s + 4u)) & 63u)
+                     : ((load_u8(sc + uint64_t(s + 4u)) >> 4u) | ((load_u8(sc + uint64_t(s)) >> 6u) << 4u));
+    uint q = (load_u8(b + 16ul + uint64_t(32u * (s >> 1u) + (k % 32u))) >> (4u * (s & 1u))) & 15u;
+    val = load_f16(b) * float(ls) * float(q) - load_f16(b + 2ul) * float(lm);
+#elif defined(OP_EMBED_F16)
+    val = load_f16(r + uint64_t(j) * 2ul);
+#elif defined(OP_EMBED_BF16)
+    val = uintBitsToFloat(uint(U16Buf(r + uint64_t(j) * 2ul).v[0]) << 16u);
+#endif
+    F32Buf(pc.ptr[2] + (uint64_t(row) * uint64_t(n) + uint64_t(j)) * 4ul).v[0] = val;
+}
+#endif
+
+#if defined(OP_RMS_NORM)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared float part[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint n_embd = pc.u[1];
+    float eps = uintBitsToFloat(pc.u[2]);
+    uint n4 = n_embd / 4u;
+    Vec4Buf xr = Vec4Buf(pc.ptr[0] + uint64_t(row) * uint64_t(n_embd) * 4ul);
+    vec4 reg[4];
+    float sum = 0.0;
+    uint k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 v = xr.v[i];
+        if (k < 4u) reg[k] = v;
+        sum += dot(v, v);
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) part[gl_SubgroupID] = sum;
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) part[0] = s;
+    }
+    barrier();
+    float inv = inversesqrt(part[0] / float(n_embd) + eps);
+    Vec4Buf wr = Vec4Buf(pc.ptr[1]);
+    Vec4Buf o = Vec4Buf(pc.ptr[2] + uint64_t(row) * uint64_t(n_embd) * 4ul);
+    k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 v = (k < 4u) ? reg[k] : xr.v[i];
+        o.v[i] = v * inv * wr.v[i];
+    }
+}
+#endif
+
+#if defined(OP_ADD_RMS_NORM)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared float part[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint n_embd = pc.u[1];
+    float eps = uintBitsToFloat(pc.u[2]);
+    uint n4 = n_embd / 4u;
+    Vec4Buf xr = Vec4Buf(pc.ptr[0] + uint64_t(row) * uint64_t(n_embd) * 4ul);
+    Vec4Buf rr = Vec4Buf(pc.ptr[1] + uint64_t(row) * uint64_t(n_embd) * 4ul);
+    vec4 reg[4];
+    float sum = 0.0;
+    uint k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 v = xr.v[i] + rr.v[i];
+        xr.v[i] = v;
+        if (k < 4u) reg[k] = v;
+        sum += dot(v, v);
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) part[gl_SubgroupID] = sum;
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) part[0] = s;
+    }
+    barrier();
+    float inv = inversesqrt(part[0] / float(n_embd) + eps);
+    Vec4Buf wr = Vec4Buf(pc.ptr[2]);
+    Vec4Buf o = Vec4Buf(pc.ptr[3] + uint64_t(row) * uint64_t(n_embd) * 4ul);
+    k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 v = (k < 4u) ? reg[k] : xr.v[i];
+        o.v[i] = v * inv * wr.v[i];
+    }
+}
+#endif
+
+#if defined(OP_ROPE_Q) || defined(OP_ROPE_Q_SPLIT)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint n_rows = pc.u[0];
+    uint n_heads = pc.u[1];
+    uint head_dim = pc.u[2];
+    uint half_d = head_dim / 2u;
+    if (gx >= n_heads * half_d || gy >= n_rows) return;
+    uint h = gx / half_d;
+    uint i = gx % half_d;
+#if defined(OP_ROPE_Q_SPLIT)
+    uint step = half_d;
+    uint d = i;
+#else
+    uint step = 1u;
+    uint d = 2u * i;
+#endif
+    uint64_t at_b = ((uint64_t(gy) * uint64_t(n_heads) + uint64_t(h)) * uint64_t(head_dim) + uint64_t(d)) * 4ul;
+    uint64_t step_b = uint64_t(step) * 4ul;
+    float a = F32Buf(pc.ptr[0] + at_b).v[0];
+    float b = F32Buf(pc.ptr[0] + at_b + step_b).v[0];
+    float f = F32Buf(pc.ptr[2]).v[i];
+    uint pos = U32Buf(pc.ptr[3]).v[gy];
+    vec2 r = rot_pair(a, b, f, pos);
+    F32Buf(pc.ptr[1] + at_b).v[0] = r.x;
+    F32Buf(pc.ptr[1] + at_b + step_b).v[0] = r.y;
+}
+#endif
+
+#if defined(OP_KV_STORE) || defined(OP_KV_STORE_SPLIT)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint n_rows = pc.u[0];
+    uint n_heads = pc.u[1];
+    uint head_dim = pc.u[2];
+    uint head_stride = pc.u[3];
+    uint half_d = head_dim / 2u;
+    if (gx >= n_heads * half_d || gy >= n_rows) return;
+    uint g = gx / half_d;
+    uint i = gx % half_d;
+#if defined(OP_KV_STORE_SPLIT)
+    uint step = half_d;
+    uint d = i;
+#else
+    uint step = 1u;
+    uint d = 2u * i;
+#endif
+    uint64_t src_b = ((uint64_t(gy) * uint64_t(n_heads) + uint64_t(g)) * uint64_t(head_dim) + uint64_t(d)) * 4ul;
+    uint64_t step_f = uint64_t(step) * 4ul;
+    uint64_t step_h = uint64_t(step) * 2ul;
+    float f = F32Buf(pc.ptr[4]).v[i];
+    uint pos = U32Buf(pc.ptr[5]).v[gy];
+    uint row_base = U32Buf(pc.ptr[6]).v[gy];
+    vec2 r = rot_pair(F32Buf(pc.ptr[0] + src_b).v[0], F32Buf(pc.ptr[0] + src_b + step_f).v[0], f, pos);
+    uint64_t dst_b = (uint64_t(row_base) + uint64_t(g) * uint64_t(head_stride) + uint64_t(d)) * 2ul;
+    F16Buf(pc.ptr[2] + dst_b).v[0] = float16_t(r.x);
+    F16Buf(pc.ptr[2] + dst_b + step_h).v[0] = float16_t(r.y);
+    F16Buf(pc.ptr[3] + dst_b).v[0] = float16_t(F32Buf(pc.ptr[1] + src_b).v[0]);
+    F16Buf(pc.ptr[3] + dst_b + step_h).v[0] = float16_t(F32Buf(pc.ptr[1] + src_b + step_f).v[0]);
+}
+#endif
+
+#if defined(OP_SWIGLU)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n4 = pc.u[0] / 4u;
+    if (i >= n4) return;
+    vec4 g = Vec4Buf(pc.ptr[0]).v[i];
+    vec4 u = Vec4Buf(pc.ptr[1]).v[i];
+    Vec4Buf(pc.ptr[2]).v[i] = g / (vec4(1.0) + exp(-g)) * u;
+}
+#endif
+
+#if defined(OP_ADD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n4 = pc.u[0] / 4u;
+    if (i >= n4) return;
+    Vec4Buf(pc.ptr[2]).v[i] = Vec4Buf(pc.ptr[0]).v[i] + Vec4Buf(pc.ptr[1]).v[i];
+}
+#endif
+
+#if defined(OP_ARGMAX)
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+shared float pv[64];
+shared uint pi[64];
+
+void better(inout float bv, inout uint bi, float v, uint i) {
+    if (v > bv || (v == bv && i < bi)) {
+        bv = v;
+        bi = i;
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint n4 = pc.u[0] / 4u;
+    Vec4Buf z = Vec4Buf(pc.ptr[0] + uint64_t(row) * uint64_t(n4) * 16ul);
+    float bv = -FLT_MAX_VAL;
+    uint bi = 0xFFFFFFFFu;
+    for (uint i = t; i < n4; i += 1024u) {
+        vec4 v = z.v[i];
+        uint base = i * 4u;
+        better(bv, bi, v.x, base);
+        better(bv, bi, v.y, base + 1u);
+        better(bv, bi, v.z, base + 2u);
+        better(bv, bi, v.w, base + 3u);
+    }
+    // Subgroup argmax reduction (works identically on wave32 and wave64).
+    float smax = subgroupMax(bv);
+    uint cand = (bv == smax) ? bi : 0xFFFFFFFFu;
+    uint smin_i = subgroupMin(cand);
+    if (subgroupElect()) {
+        pv[gl_SubgroupID] = smax;
+        pi[gl_SubgroupID] = smin_i;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        bool live = gl_SubgroupInvocationID < gl_NumSubgroups;
+        bv = live ? pv[gl_SubgroupInvocationID] : -FLT_MAX_VAL;
+        bi = live ? pi[gl_SubgroupInvocationID] : 0xFFFFFFFFu;
+        float gmax = subgroupMax(bv);
+        uint gcand = (bv == gmax) ? bi : 0xFFFFFFFFu;
+        uint gmin_i = subgroupMin(gcand);
+        if (gl_SubgroupInvocationID == 0u) {
+            U32Buf(pc.ptr[1]).v[row] = gmin_i;
+        }
+    }
+}
+#endif

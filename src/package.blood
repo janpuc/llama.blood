@@ -14,8 +14,8 @@ Package {
             frameworks: ["Metal", "Foundation"]
         }
         linux: Link {
-            c_sources: ["cuda_bridge.c"]
-            include_dirs: ["."]
+            c_sources: ["linux_bridge.c"]
+            include_dirs: [".", "kernels/vulkan/vk_headers"]
             c_flags: ["-std=gnu23", "-O2", "-Wall", "-Wextra", "-Werror"]
             libs: ["dl"]
         }

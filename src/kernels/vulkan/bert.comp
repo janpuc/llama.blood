@@ -1,0 +1,226 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// XLM-RoBERTa / BERT encoder kernels for bge-m3 and bge-reranker-v2-m3:
+//   bert_embed_add : x[r, j] += pos_embd[r, j] + tok_types[j]
+//   layer_norm     : out[r] = (x[r] - mean) * rsqrt(var + eps) * w + b
+//   add_layer_norm : x[r] += res[r]; out[r] = layer_norm(x[r], w, b, eps)
+//   add_bias       : x[r, c] += bias[c]
+//   add_bias_gelu  : x[r, c] = gelu(x[r, c] + bias[c])
+//   attn_bidir     : O(1)-memory bidirectional self-attention (local_size_x = 64 = head_dim = 1 wave64)
+
+#if defined(OP_BERT_EMBED_ADD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    uint n_embd = pc.u[0];
+    uint n_rows = pc.u[1];
+    if (j >= n_embd || row >= n_rows) return;
+    uint64_t off = (uint64_t(row) * uint64_t(n_embd) + uint64_t(j)) * 4ul;
+    float x = F32Buf(pc.ptr[0] + off).v[0];
+    float pos = F32Buf(pc.ptr[1] + off).v[0];
+    float tt = F32Buf(pc.ptr[2] + uint64_t(j) * 4ul).v[0];
+    F32Buf(pc.ptr[0] + off).v[0] = x + pos + tt;
+}
+#endif
+
+#if defined(OP_LAYER_NORM)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared float part[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint n_embd = pc.u[1];
+    float eps = uintBitsToFloat(pc.u[2]);
+    uint n4 = n_embd / 4u;
+    uint64_t row_off = uint64_t(row) * uint64_t(n_embd) * 4ul;
+    Vec4Buf xr = Vec4Buf(pc.ptr[0] + row_off);
+
+    vec4 reg[4];
+    float sum = 0.0;
+    uint k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 v = xr.v[i];
+        if (k < 4u) reg[k] = v;
+        sum += v.x + v.y + v.z + v.w;
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) part[gl_SubgroupID] = sum;
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) part[0] = s / float(n_embd);
+    }
+    barrier();
+    float mean = part[0];
+
+    float var_sum = 0.0;
+    k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 d = ((k < 4u) ? reg[k] : xr.v[i]) - vec4(mean);
+        var_sum += dot(d, d);
+    }
+    var_sum = subgroupAdd(var_sum);
+    if (subgroupElect()) part[gl_SubgroupID] = var_sum;
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) part[0] = inversesqrt(s / float(n_embd) + eps);
+    }
+    barrier();
+    float inv = part[0];
+
+    Vec4Buf wr = Vec4Buf(pc.ptr[1]);
+    Vec4Buf br = Vec4Buf(pc.ptr[2]);
+    Vec4Buf o = Vec4Buf(pc.ptr[3] + row_off);
+    k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 v = (k < 4u) ? reg[k] : xr.v[i];
+        o.v[i] = (v - vec4(mean)) * inv * wr.v[i] + br.v[i];
+    }
+}
+#endif
+
+#if defined(OP_ADD_LAYER_NORM)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared float part[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint n_embd = pc.u[1];
+    float eps = uintBitsToFloat(pc.u[2]);
+    uint n4 = n_embd / 4u;
+    uint64_t row_off = uint64_t(row) * uint64_t(n_embd) * 4ul;
+    Vec4Buf xr = Vec4Buf(pc.ptr[0] + row_off);
+    Vec4Buf rr = Vec4Buf(pc.ptr[1] + row_off);
+
+    vec4 reg[4];
+    float sum = 0.0;
+    uint k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 v = xr.v[i] + rr.v[i];
+        if (k < 4u) reg[k] = v;
+        sum += v.x + v.y + v.z + v.w;
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) part[gl_SubgroupID] = sum;
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) part[0] = s / float(n_embd);
+    }
+    barrier();
+    float mean = part[0];
+
+    float var_sum = 0.0;
+    k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 d = ((k < 4u) ? reg[k] : (xr.v[i] + rr.v[i])) - vec4(mean);
+        var_sum += dot(d, d);
+    }
+    var_sum = subgroupAdd(var_sum);
+    if (subgroupElect()) part[gl_SubgroupID] = var_sum;
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) part[0] = inversesqrt(s / float(n_embd) + eps);
+    }
+    barrier();
+    float inv = part[0];
+
+    Vec4Buf wr = Vec4Buf(pc.ptr[2]);
+    Vec4Buf br = Vec4Buf(pc.ptr[3]);
+    Vec4Buf o = Vec4Buf(pc.ptr[4] + row_off);
+    k = 0u;
+    for (uint i = t; i < n4; i += 256u, k++) {
+        vec4 v = (k < 4u) ? reg[k] : (xr.v[i] + rr.v[i]);
+        o.v[i] = (v - vec4(mean)) * inv * wr.v[i] + br.v[i];
+    }
+}
+#endif
+
+#if defined(OP_ADD_BIAS) || defined(OP_ADD_BIAS_GELU)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    uint cols = pc.u[0];
+    uint rows = pc.u[1];
+    if (col >= cols || row >= rows) return;
+    uint64_t off = (uint64_t(row) * uint64_t(cols) + uint64_t(col)) * 4ul;
+    float v = F32Buf(pc.ptr[0] + off).v[0] + F32Buf(pc.ptr[1] + uint64_t(col) * 4ul).v[0];
+#if defined(OP_ADD_BIAS_GELU)
+    // Exact tanh GELU matching ggml GGML_OP_GELU.
+    float t = tanh(0.7978845608 * (v + 0.044715 * v * v * v));
+    v = 0.5 * v * (1.0 + t);
+#endif
+    F32Buf(pc.ptr[0] + off).v[0] = v;
+}
+#endif
+
+#if defined(OP_ATTN_BIDIR)
+// Bidirectional multi-head self-attention for head_dim = 64 (exact 1 wave64 on AMD Vega 11).
+// Grid: (n_heads, n_tokens, 1), Block: (64, 1, 1). Zero N^2 attention score buffer!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared float dot_part[4];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint qi = gl_WorkGroupID.y;
+
+    uint n_tokens = pc.u[0];
+    uint n_heads = pc.u[1];
+    uint head_dim = pc.u[2]; // 64
+    float scale = uintBitsToFloat(pc.u[3]);
+
+    uint stride = n_heads * head_dim;
+    uint64_t q_off = (uint64_t(qi) * uint64_t(stride) + uint64_t(h * head_dim + d)) * 4ul;
+    float qv = F32Buf(pc.ptr[0] + q_off).v[0] * scale;
+
+    uint64_t k_base = pc.ptr[1] + uint64_t(h * head_dim + d) * 4ul;
+    uint64_t v_base = pc.ptr[2] + uint64_t(h * head_dim + d) * 4ul;
+    uint64_t row_bytes = uint64_t(stride) * 4ul;
+
+    float m = -FLT_MAX_VAL;
+    float z = 0.0;
+    float o = 0.0;
+    uint n_sg = gl_NumSubgroups;
+
+    for (uint ti = 0u; ti < n_tokens; ti++) {
+        uint64_t toff = uint64_t(ti) * row_bytes;
+        float kv = F32Buf(k_base + toff).v[0];
+        float vv = F32Buf(v_base + toff).v[0];
+        float s = subgroupAdd(qv * kv);
+        if (n_sg > 1u) {
+            if (subgroupElect()) dot_part[gl_SubgroupID] = s;
+            barrier();
+            float tot = 0.0;
+            for (uint sg = 0u; sg < n_sg; sg++) tot += dot_part[sg];
+            s = tot;
+            barrier();
+        }
+        if (s > m) {
+            float f = z > 0.0 ? exp(m - s) : 0.0;
+            z *= f;
+            o *= f;
+            m = s;
+        }
+        float w = exp(s - m);
+        z += w;
+        o = fma(w, vv, o);
+    }
+
+    F32Buf(pc.ptr[3] + q_off).v[0] = z > 0.0 ? (o / z) : 0.0;
+}
+#endif

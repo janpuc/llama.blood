@@ -1,0 +1,153 @@
+/// HTTP server for XLM-RoBERTa / BERT models (`bge-m3` embeddings and `bge-reranker-v2-m3` reranking).
+/// Drop-in compatible with OpenAI `/v1/embeddings` and `llama-server` `/v1/rerank` + `/reranking`.
+namespace llama_blood_server
+
+priv const RB_HEALTH: u32 = 0
+priv const RB_PROPS: u32 = 1
+priv const RB_METRICS: u32 = 2
+priv const RB_MODELS: u32 = 3
+priv const RB_EMBED: u32 = 4
+priv const RB_RERANK: u32 = 5
+priv const RB_RERANKING: u32 = 6
+
+pub struct BertEngine {
+    pub model_name: str
+    pub tok: bcpp.UnigramTokenizer
+    pub gr: bcpp.BertGraph
+    pub requests: u64
+    pub tokens: u64
+}
+
+pub fn BertEngine.open(path: str, ctx: u32, alias: str) -> BertEngine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let m = bcpp.BertModel.open(g, path)?
+    let tok = bcpp.UnigramTokenizer.from_head(m.head)?
+    let max_toks = if ctx > 0 && ctx <= m.config.context_length { ctx } else { m.config.context_length }
+    let gr = bcpp.BertGraph.open(g, move m, max_toks)?
+    let name = if !alias.is_empty() { alias.clone() } else { model_name(path) }
+    BertEngine { model_name: name, tok: move tok, gr: move gr, requests: 0, tokens: 0 }
+}
+
+priv fn extract_inputs(v: std.json.Value) -> Vec<str> fails { Refused } {
+    let .Some(inp) = field(v, "input") else { fail bad("input is missing") }
+    if inp.as_str() is .Some(s) { return [s] }
+    if !inp.is_array() { fail bad("input must be a string or an array of strings") }
+    let n = inp.len()
+    if n == 0 { fail bad("input array must not be empty") }
+    let out: Vec<str> = []
+    for i in 0u64..n {
+        let el = inp.at(i) catch { _ => fail bad("bad input element") }
+        let .Some(s) = el.as_str() else { fail bad("input[$i] must be a string") }
+        out.push(s)
+    }
+    out
+}
+
+priv fn handle_embed(mut en: BertEngine, body: [u8]) -> str needs { bcpp.GpuSys } fails { Refused } {
+    let v = parse_body(body)?
+    let inputs = extract_inputs(v)?
+    let total_toks: u64 = 0
+    let out: str = "{\"model\":${quote(en.model_name)},\"object\":\"list\",\"data\":["
+    for i in 0u64..inputs.len() {
+        let ids = en.tok.encode_single(inputs[i].clone(), en.gr.max_tokens)
+        total_toks += ids.len()
+        let vec = en.gr.embed(ids) catch { bcpp.GpuError { message } => fail Refused { status: 500, message: message } }
+        if i > 0 { out.push(",") }
+        out.push("{\"object\":\"embedding\",\"index\":$i,\"embedding\":[")
+        for j in 0u64..vec.len() {
+            if j > 0 { out.push(",") }
+            out.push("${vec[j]}")
+        }
+        out.push("]}")
+    }
+    en.requests += 1
+    en.tokens += total_toks
+    out.push("],\"usage\":{\"prompt_tokens\":$total_toks,\"total_tokens\":$total_toks}}")
+    out
+}
+
+@derive(Copy)
+priv struct RankedItem { idx: u64, score: f32 }
+
+priv fn handle_rerank(mut en: BertEngine, body: [u8]) -> str needs { bcpp.GpuSys } fails { Refused } {
+    let v = parse_body(body)?
+    let query = need_str(v, "query")?
+    let .Some(docs_v) = field(v, "documents") else { fail bad("documents is missing") }
+    if !docs_v.is_array() { fail bad("documents must be an array of strings") }
+    let n = docs_v.len()
+    let top_n = opt_count(v, "top_n")?
+    let total_toks: u64 = 0
+    let items: Vec<RankedItem> = []
+    for i in 0u64..n {
+        let el = docs_v.at(i) catch { _ => fail bad("bad document element") }
+        let .Some(doc) = el.as_str() else { fail bad("documents[$i] must be a string") }
+        let ids = en.tok.encode_pair(query.clone(), doc, en.gr.max_tokens)
+        total_toks += ids.len()
+        let sc = en.gr.rerank(ids) catch { bcpp.GpuError { message } => fail Refused { status: 500, message: message } }
+        items.push(RankedItem { idx: i, score: sc })
+    }
+    // Insertion sort descending by score (rerank batches are small, <= 100 docs).
+    for i in 1u64..items.len() {
+        let cur = items[i]
+        let j = i
+        while j > 0 && items[j - 1].score < cur.score {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = cur
+    }
+    let limit = if top_n > 0 && top_n.to_u64() < items.len() { top_n.to_u64() } else { items.len() }
+    en.requests += 1
+    en.tokens += total_toks
+    let out: str = "{\"model\":${quote(en.model_name)},\"object\":\"list\",\"usage\":{\"prompt_tokens\":$total_toks,\"total_tokens\":$total_toks},\"results\":["
+    for i in 0u64..limit {
+        if i > 0 { out.push(",") }
+        out.push("{\"index\":${items[i].idx},\"relevance_score\":${items[i].score}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn bert_answer(mut en: BertEngine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome needs { bcpp.GpuSys } {
+    let origin = req.header("origin")
+    let route = meta.route_id
+    let reply = match route {
+        RB_HEALTH => json(200, "{\"status\":\"ok\"}")
+        RB_PROPS => json(200, "{\"is_sleeping\":false,\"model_alias\":${quote(en.model_name)},\"default_generation_settings\":{\"n_ctx\":${en.gr.max_tokens}}}")
+        RB_METRICS => http.Response.text(200, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing 0\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total ${en.tokens}\n").with_content_type("text/plain; version=0.0.4")
+        RB_MODELS => json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.model_name)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        RB_EMBED => try {
+            json(200, handle_embed(mut en, req.body_bytes())?)
+        } catch {
+            r => refusal(R_CHAT, r)
+        }
+        RB_RERANK | RB_RERANKING => try {
+            json(200, handle_rerank(mut en, req.body_bytes())?)
+        } catch {
+            r => refusal(R_CHAT, r)
+        }
+        _ => json(404, error_json(Api.OpenAi, 404, "no such route"))
+    }
+    http.Outcome.Reply(cors(move reply, origin))
+}
+
+pub layer BertServer(state: std.sync.Shared<std.sync.Mutex<BertEngine>>, access: Access): http.Exchange needs { bcpp.GpuSys, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", RB_HEALTH)?
+        b.add(.Get, "/props", RB_PROPS)?
+        b.add(.Get, "/metrics", RB_METRICS)?
+        b.add(.Get, "/v1/models", RB_MODELS)?
+        b.add(.Post, "/v1/embeddings", RB_EMBED)?
+        b.add(.Post, "/v1/rerank", RB_RERANK)?
+        b.add(.Post, "/reranking", RB_RERANKING)?
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if refuse_request(access, req) is .Some(r) { return http.ExchangeHeadVerdict.Reply(refusal(R_CHAT, r)) }
+        http.ExchangeHeadVerdict.Proceed
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if refuse_request(access, req) is .Some(r) { return http.Outcome.Reply(refusal(R_CHAT, r)) }
+        let created = std.sys.Clock.wall().ns / 1_000_000_000
+        std.sync.Shared.with_mutex(state, { mut en => bert_answer(mut en, meta, req, created) })
+    }
+}

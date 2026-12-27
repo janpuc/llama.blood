@@ -7,15 +7,22 @@ priv const MAX_BODY: u64 = 16_777_216
 
 priv struct Flags {
     model: str
+    host: str
     port: u16
     ctx: u32
     tail: u32
     agents: u32
+    alias: str
     template: str
     no_think: bool
     origins: Vec<str>
     kv_dir: str
     kv_gb: u32
+    sleep_idle_s: u32
+    embedding: bool
+    reranking: bool
+    pooling: str
+    metrics: bool
 }
 
 priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError } {
@@ -25,32 +32,60 @@ priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError
 }
 
 priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
-    if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
-    let f = Flags { model: args[0].clone(), port: 8080, ctx: 8192, tail: 1024, agents: 16, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20 }
-    let i: u64 = 1
+    if args.len() == 0 { fail bcpp.GpuError { message: USAGE } }
+    let f = Flags {
+        model: "", host: "127.0.0.1", port: 8080, ctx: 8192, tail: 1024, agents: 16,
+        alias: "", template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20,
+        sleep_idle_s: 0, embedding: false, reranking: false, pooling: "", metrics: false,
+    }
+    let i: u64 = 0
+    if !args[0].starts_with("-") {
+        f.model = args[0].clone()
+        i = 1
+    }
     while i < args.len() {
         let a = args[i].clone()
         i += 1
-        if a == "--no-think" {
-            f.no_think = true
-            continue
+        match a {
+            "--no-think" => { f.no_think = true; continue }
+            "--embedding" => { f.embedding = true; continue }
+            "--reranking" => { f.reranking = true; continue }
+            "--metrics" => { f.metrics = true; continue }
+            "--cont-batching" => { continue }
+            _ => {}
         }
         if i >= args.len() { fail bcpp.GpuError { message: USAGE } }
         let v = args[i].clone()
         i += 1
         match a {
+            "--model" | "-m" => f.model = v
+            "--host" => f.host = v
             "--port" => f.port = number(a, v, 0, 65535)?.to_u16()
-            "--ctx" => f.ctx = number(a, v, 16, 1_048_576)?
+            "--ctx" | "--ctx-size" | "-c" => f.ctx = number(a, v, 16, 1_048_576)?
             "--tail" => f.tail = number(a, v, 64, 1_048_576)?
-            "--agents" => f.agents = number(a, v, 1, 16)?
+            "--agents" | "--parallel" | "-np" => f.agents = number(a, v, 1, 16)?
+            "--alias" => f.alias = v
             "--chat-template" => f.template = v
             "--allow-origin" => f.origins.push(v)
             "--kv-cache-dir" => f.kv_dir = v
             "--kv-cache-size" => f.kv_gb = number(a, v, 1, 1_000_000)?
-            _ => fail bcpp.GpuError { message: USAGE }
+            "--sleep-idle-seconds" => f.sleep_idle_s = number(a, v, 0, 1_000_000)?
+            "--pooling" => f.pooling = v
+            // Accepted for drop-in llama-server / llmkube compatibility.
+            "--n-gpu-layers" | "-ngl" | "--batch-size" | "--ubatch-size" | "--threads" | "-t" |
+            "--cache-ram" | "--cache-type-k" | "--cache-type-v" | "--flash-attn" | "--load-mode" => {}
+            _ => fail bcpp.GpuError { message: "unknown flag: $a\n$USAGE" }
         }
     }
+    if f.model.is_empty() { fail bcpp.GpuError { message: USAGE } }
     f
+}
+
+priv fn bind_addr_for(host: str) -> (u32, bool) {
+    if host == "0.0.0.0" || host == "::" || host == "[::]" || host == "*" {
+        return (0u32, true)
+    }
+    (http.LOOPBACK, false)
 }
 
 /// The file name without `.gguf`.
@@ -100,20 +135,47 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
     }
 }
 
+priv fn serve_bert(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
+    let en = BertEngine.open(f.model, f.ctx, f.alias)?
+    let mode = if en.gr.config.has_cls_head { "rerank+embed" } else { "embed" }
+    let about = "${en.model_name} (bert $mode), context ${en.gr.max_tokens}"
+    let state = std.sync.Shared.new_mutex<BertEngine>(move en)
+    defer std.sync.Shared.release_mutex<BertEngine>(move state)
+    let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { stop.close() ?? () }
+    let (bind_addr, any_host) = bind_addr_for(f.host.clone())
+    let (srv, h) = http.BoundServer.bind(http.ServerConfig { addr: bind_addr, port: f.port, config: http.Config { max_body: MAX_BODY }, drain_ms: 2000 })?
+    defer h.release()
+    let access = Access { port: h.port(), origins: f.origins.clone(), allow_any_host: any_host }
+    let listen_host = if any_host { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.eprintln("llama-blood-server: $about\nlistening on http://$listen_host:${access.port}")
+    provide { BertServer(state, access), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, http.Ticker.None } {
+        http.BoundServer.run_on_signals(move srv, stop)?
+    }
+}
+
 priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
+    let head = bcpp.read_head_file(f.model)?
+    if bcpp.is_bert_gguf(head) {
+        serve_bert(f)?
+        return
+    }
     // Free disk space a save leaves, in GB. Only tests change it.
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
     let en = Engine.open(f.model, f.ctx, f.tail, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
+    if !f.alias.is_empty() { en.host.model = f.alias.clone() }
     let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once"
     let state = std.sync.Shared.new_mutex<Engine>(move en)
     defer std.sync.Shared.release_mutex<Engine>(move state)
     let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { stop.close() ?? () }
-    let (srv, h) = http.BoundServer.bind(http.ServerConfig { port: f.port, config: http.Config { max_body: MAX_BODY }, drain_ms: 2000 })?
+    let (bind_addr, any_host) = bind_addr_for(f.host.clone())
+    let (srv, h) = http.BoundServer.bind(http.ServerConfig { addr: bind_addr, port: f.port, config: http.Config { max_body: MAX_BODY }, drain_ms: 2000 })?
     defer h.release()
-    let access = Access { port: h.port(), origins: f.origins.clone() }
-    std.sys.Stdio.eprintln("llama-blood-server: $about\nlistening on http://127.0.0.1:${access.port}")
+    let access = Access { port: h.port(), origins: f.origins.clone(), allow_any_host: any_host }
+    let listen_host = if any_host { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.eprintln("llama-blood-server: $about\nlistening on http://$listen_host:${access.port}")
     provide { Server(state, access, h), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, http.Ticker.None } {
         http.BoundServer.run_on_signals(move srv, stop)?
     }

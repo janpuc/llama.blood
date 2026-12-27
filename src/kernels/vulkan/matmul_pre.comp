@@ -1,0 +1,119 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Quantized prefill matmul: Y [n_rows, n_out] = X [n_rows, n_in] * W^T, for 1..512 rows.
+// 64x64 output tile, 256 threads (16x16 grid of 4x4 register accumulators = 16 FP32 regs/thread).
+// Matches enc_matmul_pre.blood grid/block geometry and fits in 17.9 KB LDS (no bank conflicts).
+
+const uint PRE_R = 64u;
+const uint PRE_O = 64u;
+const uint PRE_K = 32u;
+const uint PRE_KS = 36u;
+const uint PRE_OS = 68u;
+const uint PRE_THREADS = 256u;
+
+layout(local_size_x = PRE_THREADS, local_size_y = 1, local_size_z = 1) in;
+
+shared float xs[PRE_R * PRE_KS];
+shared float ws[PRE_K * PRE_OS];
+
+void decode8_fmt(uint64_t row, uint k, uint part, out float w[8]) {
+#if defined(FMT_Q4_0)
+    decode8_q4_0(row, k, part, w);
+#elif defined(FMT_Q4_1)
+    decode8_q4_1(row, k, part, w);
+#elif defined(FMT_Q4_K)
+    decode8_q4_K(row, k, part, w);
+#elif defined(FMT_Q6_K)
+    decode8_q6_K(row, k, part, w);
+#elif defined(FMT_Q8_0)
+    decode8_q8_0(row, k, part, w);
+#elif defined(FMT_F16)
+    decode8_f16(row, k, part, w);
+#elif defined(FMT_BF16)
+    decode8_bf16(row, k, part, w);
+#endif
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n_in = pc.u[0];
+    uint n_out = pc.u[1];
+    uint n_rows = pc.u[2];
+    uint row_bytes = pc.u[3];
+
+    uint o0 = gl_WorkGroupID.x * PRE_O;
+    uint r0 = gl_WorkGroupID.y * PRE_R;
+
+    // 256 threads: 64 output columns x 4 quarters of 8 weights each.
+    uint wo = tid / 4u;
+    uint part = tid & 3u;
+    bool w_ok = (o0 + wo) < n_out;
+    uint64_t w_row = pc.ptr[0] + uint64_t(w_ok ? (o0 + wo) : 0u) * uint64_t(row_bytes);
+
+    // 16x16 thread layout over 64x64 tile: each thread accumulates 4 rows x 4 cols.
+    uint tr = (tid / 16u) * 4u;
+    uint tc = (tid % 16u) * 4u;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    for (uint k = 0u; k < n_in; k += PRE_K) {
+        // Cooperative load of X tile [64, 32] as vec4s (512 loads / 256 threads = 2 per thread).
+        for (uint e = tid; e < (PRE_R * PRE_K) / 4u; e += PRE_THREADS) {
+            uint r = e / (PRE_K / 4u);
+            uint c = (e % (PRE_K / 4u)) * 4u;
+            vec4 xv = vec4(0.0);
+            if (r0 + r < n_rows && k + c < n_in) {
+                xv = Vec4Buf(pc.ptr[1] + (uint64_t(r0 + r) * uint64_t(n_in) + uint64_t(k + c)) * 4ul).v[0];
+            }
+            uint dst = r * PRE_KS + c;
+            xs[dst + 0u] = xv.x;
+            xs[dst + 1u] = xv.y;
+            xs[dst + 2u] = xv.z;
+            xs[dst + 3u] = xv.w;
+        }
+
+        // Cooperative dequant of W tile [32, 64] (1 decode8 per thread).
+        uint j0 = 8u * part;
+        if (w_ok) {
+            float wv[8];
+            decode8_fmt(w_row, k, part, wv);
+            for (uint i = 0u; i < 8u; i++) {
+                ws[(j0 + i) * PRE_OS + wo] = wv[i];
+            }
+        } else {
+            for (uint i = 0u; i < 8u; i++) {
+                ws[(j0 + i) * PRE_OS + wo] = 0.0;
+            }
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < PRE_K; kk++) {
+            uint wbase = kk * PRE_OS + tc;
+            vec4 b = vec4(ws[wbase + 0u], ws[wbase + 1u], ws[wbase + 2u], ws[wbase + 3u]);
+            acc0 = fma(vec4(xs[(tr + 0u) * PRE_KS + kk]), b, acc0);
+            acc1 = fma(vec4(xs[(tr + 1u) * PRE_KS + kk]), b, acc1);
+            acc2 = fma(vec4(xs[(tr + 2u) * PRE_KS + kk]), b, acc2);
+            acc3 = fma(vec4(xs[(tr + 3u) * PRE_KS + kk]), b, acc3);
+        }
+        barrier();
+    }
+
+    vec4 rows_out[4] = vec4[4](acc0, acc1, acc2, acc3);
+    for (uint i = 0u; i < 4u; i++) {
+        uint rr = r0 + tr + i;
+        if (rr < n_rows) {
+            uint64_t row_base = pc.ptr[2] + uint64_t(rr) * uint64_t(n_out) * 4ul;
+            for (uint j = 0u; j < 4u; j++) {
+                uint cc = o0 + tc + j;
+                if (cc < n_out) {
+                    F32Buf(row_base + uint64_t(cc) * 4ul).v[0] = rows_out[i][j];
+                }
+            }
+        }
+    }
+}

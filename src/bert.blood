@@ -1,0 +1,605 @@
+/// XLM-RoBERTa / BERT encoder (`bge-m3` embeddings and `bge-reranker-v2-m3` cross-encoder):
+/// GGUF loader, SentencePiece Unigram Viterbi tokenizer, and O(1)-attention-memory Vulkan graph.
+namespace bcpp
+
+/// True when the GGUF header declares `general.architecture == "bert"`.
+pub fn is_bert_gguf(head: [u8]) -> bool {
+    if gguf.get_str(head, "general.architecture") is .Some(a) { return a == "bert" }
+    false
+}
+
+@derive(Copy)
+pub struct BertConfig {
+    pub layers: u32
+    pub n_embd: u32
+    pub n_ff: u32
+    pub heads: u32
+    pub head_dim: u32
+    pub n_vocab: u32
+    pub context_length: u32
+    pub norm_eps: f32
+    pub has_cls_head: bool
+}
+
+@derive(Copy)
+pub struct BertLayer {
+    pub attn_q: TensorRef
+    pub attn_q_bias: TensorRef
+    pub attn_k: TensorRef
+    pub attn_k_bias: TensorRef
+    pub attn_v: TensorRef
+    pub attn_v_bias: TensorRef
+    pub attn_output: TensorRef
+    pub attn_output_bias: TensorRef
+    pub attn_output_norm: TensorRef
+    pub attn_output_norm_bias: TensorRef
+    pub ffn_up: TensorRef
+    pub ffn_up_bias: TensorRef
+    pub ffn_down: TensorRef
+    pub ffn_down_bias: TensorRef
+    pub layer_output_norm: TensorRef
+    pub layer_output_norm_bias: TensorRef
+}
+
+pub struct BertWeights {
+    pub token_embd: TensorRef
+    pub position_embd: TensorRef
+    pub token_types: TensorRef
+    pub token_embd_norm: TensorRef
+    pub token_embd_norm_bias: TensorRef
+    pub layers: Vec<BertLayer>
+    pub cls_weight: TensorRef
+    pub cls_bias: TensorRef
+    pub cls_out_weight: TensorRef
+    pub cls_out_bias: TensorRef
+}
+
+pub struct BertModel {
+    pub config: BertConfig
+    pub buf: Buf
+    pub file_len: u64
+    pub head: Vec<u8>
+    pub weights: BertWeights
+}
+
+/// SentencePiece Unigram Viterbi tokenizer (`tokenizer.ggml.model == "t5"`).
+pub struct UnigramTokenizer {
+    pub piece_id: Map<Vec<u8>, u32>
+    pub scores: Vec<f32>
+    pub max_piece_bytes: u64
+    pub bos: u32
+    pub eos: u32
+    pub unk: u32
+    pub sep: u32
+    pub add_space_prefix: bool
+    pub remove_extra_ws: bool
+}
+
+priv fn bert_read_f32_le(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, at))
+}
+
+pub fn UnigramTokenizer.from_head(head: [u8]) -> UnigramTokenizer fails { GpuError } {
+    let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
+        fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }
+    }
+    let .Some(sc) = gguf.get_array_info(head, "tokenizer.ggml.scores") else {
+        fail GpuError { message: "missing GGUF key tokenizer.ggml.scores" }
+    }
+    if sc.count != toks.count || sc.data_offset + 4 * sc.count > head.len() {
+        fail GpuError { message: "bad tokenizer.ggml.scores array" }
+    }
+    let piece_id: Map<Vec<u8>, u32> = Map.new()
+    let scores: Vec<f32> = []
+    let max_len: u64 = 1
+    let pos = toks.data_offset
+    for id in 0u64..toks.count {
+        let .Some(sr) = gguf.read_str_span(head, pos, gguf.MAX_STR_LEN) else {
+            fail GpuError { message: "bad token string $id" }
+        }
+        pos = sr.next
+        let .Some(text) = sr.span.slice(head) else { fail GpuError { message: "bad token string $id" } }
+        let s = bert_read_f32_le(head, sc.data_offset + 4 * id)
+        scores.push(s)
+        if !text.is_empty() {
+            let key: Vec<u8> = []
+            for b in text { key.push(b) }
+            if key.len() > max_len { max_len = key.len() }
+            if !piece_id.contains(key) {
+                piece_id.insert(move key, id.to_u32())
+            }
+        }
+    }
+    let bos = gguf.get_u32(head, "tokenizer.ggml.bos_token_id") ?? 0u32
+    let eos = gguf.get_u32(head, "tokenizer.ggml.eos_token_id") ?? 2u32
+    let unk = gguf.get_u32(head, "tokenizer.ggml.unknown_token_id") ?? 3u32
+    let sep = gguf.get_u32(head, "tokenizer.ggml.seperator_token_id") ?? eos
+    let add_sp = gguf.get_bool(head, "tokenizer.ggml.add_space_prefix") ?? true
+    let rem_ws = gguf.get_bool(head, "tokenizer.ggml.remove_extra_whitespaces") ?? true
+    UnigramTokenizer {
+        piece_id: piece_id,
+        scores: scores,
+        max_piece_bytes: max_len,
+        bos: bos,
+        eos: eos,
+        unk: unk,
+        sep: sep,
+        add_space_prefix: add_sp,
+        remove_extra_ws: rem_ws,
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+/// Normalizes text the SentencePiece way: collapses ASCII whitespace and maps spaces to U+2581.
+priv fn sp_normalize(raw: [u8], add_space_prefix: bool, remove_extra_ws: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    if remove_extra_ws {
+        while i < raw.len() && is_ascii_ws(raw[i]) { i += 1 }
+    }
+    if i >= raw.len() { return out }
+    if add_space_prefix {
+        out.push(0xE2u8); out.push(0x96u8); out.push(0x81u8)
+    }
+    let prev_ws = false
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if is_ascii_ws(b) {
+            if remove_extra_ws && prev_ws { continue }
+            prev_ws = true
+            out.push(0xE2u8); out.push(0x96u8); out.push(0x81u8)
+        } else {
+            prev_ws = false
+            out.push(b)
+        }
+    }
+    if remove_extra_ws && prev_ws && out.len() >= 3 {
+        // Trim trailing U+2581
+        let n = out.len() - 3
+        let trimmed: Vec<u8> = []
+        for k in 0u64..n { trimmed.push(out[k]) }
+        return trimmed
+    }
+    out
+}
+
+/// Viterbi Unigram segmentation into token IDs (without BOS/EOS wrappers).
+pub fn UnigramTokenizer.encode_raw(tok: UnigramTokenizer, text: str) -> Vec<u32> {
+    let norm = sp_normalize(std.bytes.of_str(text), tok.add_space_prefix, tok.remove_extra_ws)
+    let n = norm.len()
+    if n == 0 { return [] }
+
+    // Collect valid UTF-8 character boundary offsets.
+    let bounds: Vec<u64> = []
+    let p: u64 = 0
+    while p < n {
+        bounds.push(p)
+        let l = utf8_len(norm[p])
+        p += if l > 0 && p + l <= n { l } else { 1u64 }
+    }
+    bounds.push(n)
+    let nc = bounds.len() - 1
+
+    let neg_inf: f64 = -1.0e30
+    let best_score: Vec<f64> = Vec.filled(nc + 1, neg_inf)
+    let best_prev: Vec<u64> = Vec.filled(nc + 1, 0u64)
+    let best_id: Vec<u32> = Vec.filled(nc + 1, tok.unk)
+    best_score[0] = 0.0
+
+    let probe: Vec<u8> = []
+    for i in 0u64..nc {
+        let base_s = best_score[i]
+        if base_s <= neg_inf / 2.0 { continue }
+        let start_b = bounds[i]
+        let matched_any = false
+        let j = i + 1
+        while j <= nc {
+            let end_b = bounds[j]
+            if end_b - start_b > tok.max_piece_bytes { break }
+            probe.clear()
+            for k in start_b..end_b { probe.push(norm[k]) }
+            if tok.piece_id.lookup(probe) is .Some(id) {
+                matched_any = true
+                let sc = base_s + tok.scores[id.to_u64()].to_f64()
+                if sc > best_score[j] {
+                    best_score[j] = sc
+                    best_prev[j] = i
+                    best_id[j] = id
+                }
+            }
+            j += 1
+        }
+        if !matched_any {
+            // Single character fallback to <unk> with penalty.
+            let sc = base_s - 20.0
+            if sc > best_score[i + 1] {
+                best_score[i + 1] = sc
+                best_prev[i + 1] = i
+                best_id[i + 1] = tok.unk
+            }
+        }
+    }
+
+    // Backtrack from nc -> 0.
+    let rev: Vec<u32> = []
+    let cur = nc
+    while cur > 0 {
+        rev.push(best_id[cur])
+        cur = best_prev[cur]
+    }
+    let out: Vec<u32> = []
+    let r = rev.len()
+    while r > 0 {
+        r -= 1
+        out.push(rev[r])
+    }
+    out
+}
+
+/// Encodes a single text for embedding: `<s> tokens </s>`, truncated to `max_len`.
+pub fn UnigramTokenizer.encode_single(tok: UnigramTokenizer, text: str, max_len: u32) -> Vec<u32> {
+    let raw = tok.encode_raw(text)
+    let cap: u64 = if max_len > 2 { (max_len - 2).to_u64() } else { 0u64 }
+    let out: Vec<u32> = [tok.bos]
+    let take = std.num.min(raw.len(), cap)
+    for i in 0u64..take { out.push(raw[i]) }
+    out.push(tok.eos)
+    out
+}
+
+/// Encodes a `(query, document)` pair for XLM-RoBERTa reranking: `<s> q </s></s> d </s>`.
+pub fn UnigramTokenizer.encode_pair(tok: UnigramTokenizer, query: str, doc: str, max_len: u32) -> Vec<u32> {
+    let q = tok.encode_raw(query)
+    let d = tok.encode_raw(doc)
+    let budget: u64 = if max_len > 4 { (max_len - 4).to_u64() } else { 0u64 }
+    let q_take = std.num.min(q.len(), budget / 2 + 1)
+    let d_room = if budget > q_take { budget - q_take } else { 0u64 }
+    let d_take = std.num.min(d.len(), d_room)
+    // If doc is short, give leftover budget back to query.
+    if d_take < d_room && q_take < q.len() {
+        q_take = std.num.min(q.len(), budget - d_take)
+    }
+    let out: Vec<u32> = [tok.bos]
+    for i in 0u64..q_take { out.push(q[i]) }
+    out.push(tok.sep)
+    out.push(tok.sep)
+    for i in 0u64..d_take { out.push(d[i]) }
+    out.push(tok.eos)
+    out
+}
+
+pub fn BertModel.open(g: Gpu, path: str) -> BertModel needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let buf = g.map_file(path, mut file_len)?
+    let head = read_head(buf, file_len)?
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() { fail GpuError { message: "invalid BERT GGUF header" } }
+    if !is_bert_gguf(head) { fail GpuError { message: "expected general.architecture == bert" } }
+
+    let index: Map<str, u64> = Map.new()
+    let refs: Vec<TensorRef> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "non-UTF-8 tensor name" } }
+        index.insert(name, refs.len())
+        refs.push(to_ref(t, info.data_offset))
+    }
+
+    let n_layers = need_u32(head, "bert.block_count")?
+    let n_embd = need_u32(head, "bert.embedding_length")?
+    let n_ff = need_u32(head, "bert.feed_forward_length")?
+    let heads = need_u32(head, "bert.attention.head_count")?
+    let head_dim = n_embd / heads
+    if head_dim != 64u32 { fail GpuError { message: "BERT encoder requires head_dim 64, got $head_dim" } }
+    let ctx_len = gguf.get_u32(head, "bert.context_length") ?? 8192u32
+    let eps = gguf.get_f32(head, "bert.attention.layer_norm_epsilon") ?? 1.0e-5f32
+
+    let token_embd = need_tensor(index, refs, "token_embd.weight")?
+    let position_embd = need_tensor(index, refs, "position_embd.weight")?
+    let token_types = need_vector(index, refs, "token_types.weight", n_embd)?
+    let token_embd_norm = need_vector(index, refs, "token_embd_norm.weight", n_embd)?
+    let token_embd_norm_bias = need_vector(index, refs, "token_embd_norm.bias", n_embd)?
+
+    let layers: Vec<BertLayer> = []
+    for l in 0u32..n_layers {
+        let p = "blk.$l."
+        layers.push(BertLayer {
+            attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, n_embd)?,
+            attn_q_bias: need_vector(index, refs, "${p}attn_q.bias", n_embd)?,
+            attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, n_embd)?,
+            attn_k_bias: need_vector(index, refs, "${p}attn_k.bias", n_embd)?,
+            attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, n_embd)?,
+            attn_v_bias: need_vector(index, refs, "${p}attn_v.bias", n_embd)?,
+            attn_output: need_weight(index, refs, "${p}attn_output.weight", n_embd, n_embd)?,
+            attn_output_bias: need_vector(index, refs, "${p}attn_output.bias", n_embd)?,
+            attn_output_norm: need_vector(index, refs, "${p}attn_output_norm.weight", n_embd)?,
+            attn_output_norm_bias: need_vector(index, refs, "${p}attn_output_norm.bias", n_embd)?,
+            ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
+            ffn_up_bias: need_vector(index, refs, "${p}ffn_up.bias", n_ff)?,
+            ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
+            ffn_down_bias: need_vector(index, refs, "${p}ffn_down.bias", n_embd)?,
+            layer_output_norm: need_vector(index, refs, "${p}layer_output_norm.weight", n_embd)?,
+            layer_output_norm_bias: need_vector(index, refs, "${p}layer_output_norm.bias", n_embd)?,
+        })
+    }
+
+    let none = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
+    let has_cls = index.contains("cls.weight") && index.contains("cls.output.weight")
+    let cls_w = if has_cls { need_weight(index, refs, "cls.weight", n_embd, n_embd)? } else { none }
+    let cls_b = if has_cls { need_vector(index, refs, "cls.bias", n_embd)? } else { none }
+    let cls_ow = if has_cls { need_vector(index, refs, "cls.output.weight", n_embd)? } else { none }
+    let cls_ob = if has_cls { need_vector(index, refs, "cls.output.bias", 1u32)? } else { none }
+
+    let cfg = BertConfig {
+        layers: n_layers,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        heads: heads,
+        head_dim: head_dim,
+        n_vocab: token_embd.n_out,
+        context_length: ctx_len,
+        norm_eps: eps,
+        has_cls_head: has_cls,
+    }
+    BertModel {
+        config: cfg,
+        buf: buf,
+        file_len: file_len,
+        head: head,
+        weights: BertWeights {
+            token_embd: token_embd,
+            position_embd: position_embd,
+            token_types: token_types,
+            token_embd_norm: token_embd_norm,
+            token_embd_norm_bias: token_embd_norm_bias,
+            layers: layers,
+            cls_weight: cls_w,
+            cls_bias: cls_b,
+            cls_out_weight: cls_ow,
+            cls_out_bias: cls_ob,
+        },
+    }
+}
+
+pub struct BertGraph {
+    pub config: BertConfig
+    pub max_tokens: u32
+    priv g: Gpu
+    priv w: Buf
+    priv weights: BertWeights
+    priv ops: OpsPipes
+    priv mm_pre: MatmulPrePipes
+    priv p_embed_add: Pipe
+    priv p_layer_norm: Pipe
+    priv p_add_ln: Pipe
+    priv p_add_bias: Pipe
+    priv p_add_bias_gelu: Pipe
+    priv p_attn_bidir: Pipe
+    priv tokens: Buf
+    priv x: Buf
+    priv xn: Buf
+    priv q: Buf
+    priv k: Buf
+    priv v: Buf
+    priv att: Buf
+    priv ff: Buf
+    priv cls_out_w_cpu: Vec<f32>
+    priv cls_out_b_cpu: f32
+    priv cls_b_cpu: Vec<f32>
+}
+
+pub fn BertGraph.open(g: Gpu, move m: BertModel, max_tokens: u32) -> BertGraph needs { GpuSys } fails { GpuError } {
+    let c = m.config
+    let cap = std.num.min(max_tokens, c.context_length)
+    let s = Shape { rows: 1u32, heads: c.heads, kv_heads: c.heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let consts = s.consts()
+    let ops = OpsPipes.open(g, s)?
+    let mm_pre = MatmulPrePipes.open(g, s)?
+
+    let e = c.n_embd.to_u64()
+    let ff_dim = c.n_ff.to_u64()
+    let n = cap.to_u64()
+
+    // Pre-read tiny classification head vectors to host if reranker model.
+    let cls_ow_cpu: Vec<f32> = []
+    let cls_b_cpu: Vec<f32> = []
+    let cls_ob_cpu: f32 = 0.0f32
+    if c.has_cls_head {
+        let raw_ow: Vec<u8> = Vec.filled(e * 4, 0u8)
+        m.buf.read(m.weights.cls_out_weight.off, mut raw_ow)?
+        cls_ow_cpu = bytes_f32(raw_ow)
+        let raw_cb: Vec<u8> = Vec.filled(e * 4, 0u8)
+        m.buf.read(m.weights.cls_bias.off, mut raw_cb)?
+        cls_b_cpu = bytes_f32(raw_cb)
+        let raw_ob: Vec<u8> = Vec.filled(4, 0u8)
+        m.buf.read(m.weights.cls_out_bias.off, mut raw_ob)?
+        cls_ob_cpu = std.f32.from_bits(std.bytes.load_u32_le(raw_ob, 0))
+    }
+
+    BertGraph {
+        config: c,
+        max_tokens: cap,
+        g: g,
+        w: m.buf,
+        weights: m.weights,
+        ops: ops,
+        mm_pre: mm_pre,
+        p_embed_add: g.pipeline("bert_embed_add", consts)?,
+        p_layer_norm: g.pipeline("layer_norm", consts)?,
+        p_add_ln: g.pipeline("add_layer_norm", consts)?,
+        p_add_bias: g.pipeline("add_bias", consts)?,
+        p_add_bias_gelu: g.pipeline("add_bias_gelu", consts)?,
+        p_attn_bidir: g.pipeline("attn_bidir", consts)?,
+        tokens: g.buffer(n * 4)?,
+        x: g.buffer(n * e * 4)?,
+        xn: g.buffer(n * e * 4)?,
+        q: g.buffer(n * e * 4)?,
+        k: g.buffer(n * e * 4)?,
+        v: g.buffer(n * e * 4)?,
+        att: g.buffer(n * e * 4)?,
+        ff: g.buffer(n * ff_dim * 4)?,
+        cls_out_w_cpu: cls_ow_cpu,
+        cls_out_b_cpu: cls_ob_cpu,
+        cls_b_cpu: cls_b_cpu,
+    }
+}
+
+/// Chunked `mul_mm_pre` supporting any `n_rows` (splitting into strips of <= 512 rows).
+priv fn mm_pre_any(mm: MatmulPrePipes, e: Enc, w: Buf, t: TensorRef, x: Buf, y: Buf, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    let off: u32 = 0
+    while off < n_rows {
+        let take = std.num.min(512u32, n_rows - off)
+        let x_off = off.to_u64() * t.n_in.to_u64() * 4u64
+        let y_off = off.to_u64() * t.n_out.to_u64() * 4u64
+        mm.enc(e, w, t, At { buf: x, off: x_off }, At { buf: y, off: y_off }, take)?
+        off += take
+    }
+}
+
+priv fn enc_add_bias(p: Pipe, e: Enc, x: Buf, bias_w: Buf, bias_off: u64, cols: u32, rows: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p)?
+    e.buf(0, x, 0)?
+    e.buf(1, bias_w, bias_off)?
+    e.params(2, [cols, rows])?
+    e.dispatch([(cols + 255u32) / 256u32, rows, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Runs the 24-layer XLM-RoBERTa encoder on `ids` and leaves final hidden states in `gr.x` (`[n, n_embd]`).
+priv fn BertGraph.forward_hidden(gr: BertGraph, ids: [u32]) needs { GpuSys } fails { GpuError } {
+    let n = ids.len().to_u32()
+    if n == 0 || n > gr.max_tokens {
+        fail GpuError { message: "BERT sequence length $n out of range 1..${gr.max_tokens}" }
+    }
+    let tb: Vec<u8> = []
+    for id in ids { tb.push_u32_le(id) }
+    gr.tokens.write(0, tb)?
+
+    let c = gr.config
+    let w = gr.w
+    let wt = gr.weights
+    let scale = 1.0f32 / std.f64.sqrt(c.head_dim.to_f64()).to_f32()
+
+    let e = gr.g.begin()?
+    // 1. Token embedding + position embedding + token_type[0] + initial LayerNorm -> gr.x
+    gr.ops.enc_embed(e, w, wt.token_embd, at(gr.tokens, 0), at(gr.xn, 0), n)?
+    e.barrier()?
+    e.pipe(gr.p_embed_add)?
+    e.buf(0, gr.xn, 0)?
+    e.buf(1, w, wt.position_embd.off)?
+    e.buf(2, w, wt.token_types.off)?
+    e.params(3, [c.n_embd, n])?
+    e.dispatch([(c.n_embd + 255u32) / 256u32, n, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+    e.pipe(gr.p_layer_norm)?
+    e.buf(0, gr.xn, 0)?
+    e.buf(1, w, wt.token_embd_norm.off)?
+    e.buf(2, w, wt.token_embd_norm_bias.off)?
+    e.buf(3, gr.x, 0)?
+    e.params(4, [n, c.n_embd, c.norm_eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 2. 24 Transformer encoder blocks (Post-LN).
+    for l in wt.layers {
+        mm_pre_any(gr.mm_pre, e, w, l.attn_q, gr.x, gr.q, n)?
+        mm_pre_any(gr.mm_pre, e, w, l.attn_k, gr.x, gr.k, n)?
+        mm_pre_any(gr.mm_pre, e, w, l.attn_v, gr.x, gr.v, n)?
+        e.barrier()?
+        enc_add_bias(gr.p_add_bias, e, gr.q, w, l.attn_q_bias.off, c.n_embd, n)?
+        enc_add_bias(gr.p_add_bias, e, gr.k, w, l.attn_k_bias.off, c.n_embd, n)?
+        enc_add_bias(gr.p_add_bias, e, gr.v, w, l.attn_v_bias.off, c.n_embd, n)?
+        e.barrier()?
+
+        e.pipe(gr.p_attn_bidir)?
+        e.buf(0, gr.q, 0)?
+        e.buf(1, gr.k, 0)?
+        e.buf(2, gr.v, 0)?
+        e.buf(3, gr.att, 0)?
+        e.params(4, [n, c.heads, c.head_dim, scale.to_bits()])?
+        e.dispatch([c.heads, n, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+
+        mm_pre_any(gr.mm_pre, e, w, l.attn_output, gr.att, gr.xn, n)?
+        e.barrier()?
+        enc_add_bias(gr.p_add_bias, e, gr.xn, w, l.attn_output_bias.off, c.n_embd, n)?
+        e.barrier()?
+
+        // Post-LN: q = LayerNorm(x + attn_out)
+        e.pipe(gr.p_add_ln)?
+        e.buf(0, gr.x, 0)?
+        e.buf(1, gr.xn, 0)?
+        e.buf(2, w, l.attn_output_norm.off)?
+        e.buf(3, w, l.attn_output_norm_bias.off)?
+        e.buf(4, gr.q, 0)?
+        e.params(5, [n, c.n_embd, c.norm_eps.to_bits()])?
+        e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // FFN: ff = GELU(q @ ffn_up^T + bias); xn = ff @ ffn_down^T + bias
+        mm_pre_any(gr.mm_pre, e, w, l.ffn_up, gr.q, gr.ff, n)?
+        e.barrier()?
+        enc_add_bias(gr.p_add_bias_gelu, e, gr.ff, w, l.ffn_up_bias.off, c.n_ff, n)?
+        e.barrier()?
+        mm_pre_any(gr.mm_pre, e, w, l.ffn_down, gr.ff, gr.xn, n)?
+        e.barrier()?
+        enc_add_bias(gr.p_add_bias, e, gr.xn, w, l.ffn_down_bias.off, c.n_embd, n)?
+        e.barrier()?
+
+        // Post-LN: x = LayerNorm(q + ffn_out)
+        e.pipe(gr.p_add_ln)?
+        e.buf(0, gr.q, 0)?
+        e.buf(1, gr.xn, 0)?
+        e.buf(2, w, l.layer_output_norm.off)?
+        e.buf(3, w, l.layer_output_norm_bias.off)?
+        e.buf(4, gr.x, 0)?
+        e.params(5, [n, c.n_embd, c.norm_eps.to_bits()])?
+        e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    }
+
+    e.submit()?
+    let _ = e.wait()?
+}
+
+/// Computes the L2-normalized CLS embedding vector for `ids`.
+pub fn BertGraph.embed(gr: BertGraph, ids: [u32]) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    gr.forward_hidden(ids)?
+    let e = gr.config.n_embd.to_u64()
+    let raw: Vec<u8> = Vec.filled(e * 4, 0u8)
+    gr.x.read(0, mut raw)?
+    let vec = bytes_f32(raw)
+    let norm2: f64 = 0.0
+    for v in vec { norm2 += v.to_f64() * v.to_f64() }
+    let inv: f64 = if norm2 > 1.0e-24 { 1.0 / std.f64.sqrt(norm2) } else { 1.0 }
+    let out: Vec<f32> = []
+    for v in vec { out.push((v.to_f64() * inv).to_f32()) }
+    out
+}
+
+/// Computes the scalar cross-encoder relevance logit for `ids` (`<s> query </s></s> doc </s>`).
+pub fn BertGraph.rerank(gr: BertGraph, ids: [u32]) -> f32 needs { GpuSys } fails { GpuError } {
+    if !gr.config.has_cls_head {
+        fail GpuError { message: "this BERT model has no cls.weight reranker head" }
+    }
+    gr.forward_hidden(ids)?
+    let e = gr.g.begin()?
+    // Run cls.weight on CLS row 0 -> gr.xn[0..n_embd]
+    gr.mm_pre.enc(e, gr.w, gr.weights.cls_weight, at(gr.x, 0), at(gr.xn, 0), 1u32)?
+    e.submit()?
+    let _ = e.wait()?
+
+    let dim = gr.config.n_embd.to_u64()
+    let raw: Vec<u8> = Vec.filled(dim * 4, 0u8)
+    gr.xn.read(0, mut raw)?
+    let h = bytes_f32(raw)
+    let acc: f64 = gr.cls_out_b_cpu.to_f64()
+    for i in 0u64..dim {
+        let z = h[i].to_f64() + gr.cls_b_cpu[i].to_f64()
+        let e2 = std.f64.exp(2.0 * z)
+        let th = if z > 20.0 { 1.0 } else if z < -20.0 { -1.0 } else { (e2 - 1.0) / (e2 + 1.0) }
+        acc += th * gr.cls_out_w_cpu[i].to_f64()
+    }
+    acc.to_f32()
+}

@@ -6,8 +6,10 @@ priv const R_MODELS: u32 = 1
 priv const R_CHAT: u32 = 2
 priv const R_MESSAGES: u32 = 3
 priv const R_COUNT: u32 = 4
+priv const R_PROPS: u32 = 5
+priv const R_METRICS: u32 = 6
 /// OPTIONS on each path, from this id up. Every route needs its own id.
-priv const R_PREFLIGHT: u32 = 5
+priv const R_PREFLIGHT: u32 = 7
 priv const PREFLIGHTS: u32 = 4
 
 /// Who may talk to the server.
@@ -15,15 +17,19 @@ pub struct Access {
     pub port: u16
     /// Values of `--allow-origin`.
     pub origins: Vec<str>
+    /// True when bound to a non-loopback address (e.g. 0.0.0.0 / :: inside Kubernetes).
+    pub allow_any_host: bool = false
 }
 
 /// The status and message for a request that must not be served, judged by its headers. A page in
 /// the user's browser can reach localhost, also under a DNS name that points to it, so `Host` must
-/// name this server and `Origin` must be absent or allowed.
+/// name this server (unless bound to a cluster address) and `Origin` must be absent or allowed.
 pub fn refuse(a: Access, host: Option<str>, origin: Option<str>, post: bool, content_type: Option<str>) -> Option<Refused> {
-    let name = host ?? ""
-    let ok = name.eq_ignore_ascii_case("127.0.0.1:${a.port}") || name.eq_ignore_ascii_case("localhost:${a.port}")
-    if !ok { return .Some(Refused { status: 403, message: "the Host header must be 127.0.0.1:${a.port} or localhost:${a.port}" }) }
+    if !a.allow_any_host {
+        let name = host ?? ""
+        let ok = name.eq_ignore_ascii_case("127.0.0.1:${a.port}") || name.eq_ignore_ascii_case("localhost:${a.port}")
+        if !ok { return .Some(Refused { status: 403, message: "the Host header must be 127.0.0.1:${a.port} or localhost:${a.port}" }) }
+    }
     if origin is .Some(o) {
         if !a.origins.contains(o) { return .Some(Refused { status: 403, message: "this Origin is not allowed, start the server with --allow-origin to allow it" }) }
     }
@@ -73,6 +79,8 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
     let route = meta.route_id
     let reply = match route {
         R_HEALTH => json(200, "{\"status\":\"ok\",\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps}}")
+        R_PROPS => json(200, "{\"is_sleeping\":false,\"model_alias\":${quote(en.host.model)},\"default_generation_settings\":{\"n_ctx\":${en.host.ctx}}}")
+        R_METRICS => http.Response.text(200, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing ${en.count(Phase.Running)}\n# TYPE llamacpp:requests_deferred gauge\nllamacpp:requests_deferred ${en.count(Phase.Waiting)}\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total ${en.steps}\n").with_content_type("text/plain; version=0.0.4")
         R_MODELS => json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
         r if r >= R_PREFLIGHT && r < R_PREFLIGHT + PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
         R_CHAT | R_MESSAGES | R_COUNT => try {
@@ -100,6 +108,8 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
 pub layer Server(state: std.sync.Shared<std.sync.Mutex<Engine>>, access: Access, wake: http.ServerHandle): http.Exchange needs { bcpp.GpuSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", R_HEALTH)?
+        b.add(.Get, "/props", R_PROPS)?
+        b.add(.Get, "/metrics", R_METRICS)?
         b.add(.Get, "/v1/models", R_MODELS)?
         b.add(.Post, "/v1/chat/completions", R_CHAT)?
         b.add(.Post, "/v1/messages", R_MESSAGES)?

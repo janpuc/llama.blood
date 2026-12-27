@@ -12,6 +12,7 @@ gate1_*
 llama-blood-server
 src/kernels/cuda/kernels.fatbin
 src/kernels/cuda/kernels_fatbin.h
+src/kernels/vulkan/kernels_spv.h
 
 # Large model weights & third-party baseline binaries
 models/

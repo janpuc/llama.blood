@@ -1,0 +1,114 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Quantized decode matmul: Y [M, n_out] = X [M, n_in] * W^T.
+// Compiled per (FMT, M, OUT_TILE, THREADS) via tools/build_vulkan.sh.
+// Matches enc_matmul.blood grid/block geometry and decodes each quantized weight ONCE
+// across all M rows (1, 8, or 16) so shared-prefix batches read DDR4 weights 1x.
+// Subgroup-size agnostic: runs natively on both AMD Vega 11 (wave64) and wave32 GPUs.
+
+#ifndef M_ROWS
+#define M_ROWS 1
+#endif
+#ifndef OUT_TILE
+#define OUT_TILE 16
+#endif
+#ifndef THREADS
+#define THREADS 128
+#endif
+
+const uint S_PER_COL = THREADS / OUT_TILE; // 8 for r1/r16, 16 or 32 for r8
+
+layout(local_size_x = THREADS, local_size_y = 1, local_size_z = 1) in;
+
+// Reduction scratchpad: [OUT_TILE][S_PER_COL][M_ROWS] floats.
+// Max size: 16*32*8*4 = 16 KB (r8/512) or 32*8*16*4 = 16 KB (r16/256), well inside Vega's 64 KB LDS.
+shared float red[OUT_TILE * S_PER_COL * M_ROWS];
+
+void decode8_fmt(uint64_t row, uint k, uint part, out float w[8]) {
+#if defined(FMT_Q4_0)
+    decode8_q4_0(row, k, part, w);
+#elif defined(FMT_Q4_1)
+    decode8_q4_1(row, k, part, w);
+#elif defined(FMT_Q4_K)
+    decode8_q4_K(row, k, part, w);
+#elif defined(FMT_Q6_K)
+    decode8_q6_K(row, k, part, w);
+#elif defined(FMT_Q8_0)
+    decode8_q8_0(row, k, part, w);
+#elif defined(FMT_F16)
+    decode8_f16(row, k, part, w);
+#elif defined(FMT_BF16)
+    decode8_bf16(row, k, part, w);
+#endif
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint col_local = tid / S_PER_COL;
+    uint sub = tid % S_PER_COL;
+
+    uint n_in = pc.u[0];
+    uint n_out = pc.u[1];
+    uint row_bytes = pc.u[3];
+    uint col = gl_WorkGroupID.x * OUT_TILE + col_local;
+
+    uint64_t w_row = pc.ptr[0] + uint64_t(col) * uint64_t(row_bytes);
+    uint64_t x_base = pc.ptr[1];
+    uint64_t y_base = pc.ptr[2];
+
+    float acc[M_ROWS];
+    for (uint m = 0u; m < M_ROWS; m++) acc[m] = 0.0;
+
+#if S_PER_COL == 8
+    // 8 threads per output column: each thread processes a 32-weight block per 256-weight stride.
+    for (uint k = sub * 32u; k < n_in; k += 256u) {
+        for (uint part = 0u; part < 4u; part++) {
+            float w[8];
+            decode8_fmt(w_row, k, part, w);
+            uint xk = k + 8u * part;
+            vec4 w0 = vec4(w[0], w[1], w[2], w[3]);
+            vec4 w1 = vec4(w[4], w[5], w[6], w[7]);
+            for (uint m = 0u; m < M_ROWS; m++) {
+                Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
+                acc[m] += dot(xr.v[0], w0) + dot(xr.v[1], w1);
+            }
+        }
+    }
+#else
+    // 16 or 32 threads per output column: 4 threads share a 32-weight block (8 weights each).
+    const uint k_stride = (S_PER_COL / 4u) * 32u;
+    const uint k_start = (sub / 4u) * 32u;
+    const uint part = sub & 3u;
+    for (uint k = k_start; k < n_in; k += k_stride) {
+        float w[8];
+        decode8_fmt(w_row, k, part, w);
+        uint xk = k + 8u * part;
+        vec4 w0 = vec4(w[0], w[1], w[2], w[3]);
+        vec4 w1 = vec4(w[4], w[5], w[6], w[7]);
+        for (uint m = 0u; m < M_ROWS; m++) {
+            Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
+            acc[m] += dot(xr.v[0], w0) + dot(xr.v[1], w1);
+        }
+    }
+#endif
+
+    uint base_idx = (col_local * S_PER_COL + sub) * M_ROWS;
+    for (uint m = 0u; m < M_ROWS; m++) {
+        red[base_idx + m] = acc[m];
+    }
+    barrier();
+
+    // Sum over S_PER_COL in fixed order for deterministic results across runs.
+    for (uint e = tid; e < OUT_TILE * M_ROWS; e += THREADS) {
+        uint c_loc = e / M_ROWS;
+        uint m = e % M_ROWS;
+        float s = 0.0;
+        uint c_base = c_loc * S_PER_COL * M_ROWS + m;
+        for (uint j = 0u; j < S_PER_COL; j++) {
+            s += red[c_base + j * M_ROWS];
+        }
+        F32Buf(y_base + (uint64_t(m) * uint64_t(n_out) + uint64_t(gl_WorkGroupID.x * OUT_TILE + c_loc)) * 4ul).v[0] = s;
+    }
+}
