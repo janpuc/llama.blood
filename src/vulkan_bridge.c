@@ -833,6 +833,53 @@ static int32_t bc_try_import_host_map(bc_dev *d, void *m, size_t map_len, uint64
     return 0;
 }
 
+static int32_t bc_staging_transfer(bc_dev *d, bc_buf *dev_buf, uint64_t off, uint8_t *host_ptr, size_t len, bool to_device) {
+    if (len == 0) return 0;
+    const size_t chunk_cap = len < (16u * 1024u * 1024u) ? len : (16u * 1024u * 1024u);
+    bc_buf *stg = NULL;
+    if (bc_alloc_buf(d, chunk_cap,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                     0, 0, &stg) != 0) {
+        return -1;
+    }
+    if (!stg->mapped) {
+        bc_release(bc_handle(stg));
+        return bc_fail("staging buffer is not host-visible");
+    }
+    size_t done = 0;
+    int32_t rc = 0;
+    while (done < len) {
+        size_t n = len - done;
+        if (n > chunk_cap) n = chunk_cap;
+        if (to_device) memcpy(stg->mapped, host_ptr + done, n);
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        rc = bc_alloc_oneshot_cmd(d, &cmd);
+        if (rc != 0) break;
+        VkBufferCopy region = {
+            .srcOffset = to_device ? 0 : (off + done),
+            .dstOffset = to_device ? (off + done) : 0,
+            .size = n,
+        };
+        d->CmdCopyBuffer(cmd, to_device ? stg->buf : dev_buf->buf, to_device ? dev_buf->buf : stg->buf, 1, &region);
+        rc = bc_submit_oneshot(d, cmd);
+        bc_free_cmd(d, cmd);
+        if (rc != 0) break;
+        if (!to_device) memcpy(host_ptr + done, stg->mapped, n);
+        done += n;
+    }
+    bc_release(bc_handle(stg));
+    return rc;
+}
+
+static int32_t bc_zero_device_buf(bc_dev *d, bc_buf *b) {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (bc_alloc_oneshot_cmd(d, &cmd) != 0) return -1;
+    d->CmdFillBuffer(cmd, b->buf, 0, VK_WHOLE_SIZE, 0);
+    int32_t rc = bc_submit_oneshot(d, cmd);
+    bc_free_cmd(d, cmd);
+    return rc;
+}
+
 int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t *out_buf, uint64_t *out_file_len) {
     bc_dev *d = bc_get(dev, BC_DEV);
     if (!d) return bc_fail("not a device");
@@ -857,35 +904,46 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
     if (m == MAP_FAILED) return bc_fail(strerror(map_errno));
 
     bc_buf *b = NULL;
-    const char *no_zero_copy = getenv("LLAMA_BLOOD_VK_NO_ZERO_COPY");
-    if ((!no_zero_copy || strcmp(no_zero_copy, "1") != 0) &&
+    const char *want_zc = getenv("LLAMA_BLOOD_VK_ZERO_COPY");
+    if (want_zc && strcmp(want_zc, "1") == 0 &&
         bc_try_import_host_map(d, m, map_len, (uint64_t)st.st_size, &b) == 0) {
-        fprintf(stderr, "llama-blood-vk: mapped %.1f MiB (zero-copy)\n", (double)st.st_size / 1048576.0);
+        fprintf(stderr, "llama-blood-vk: loaded %.1f MiB (zero-copy, mt=%u flags=0x%x)\n",
+                (double)st.st_size / 1048576.0, b->mem_type, d->mem_props.memoryTypes[b->mem_type].propertyFlags);
         *out_buf = bc_handle(b);
         *out_file_len = (uint64_t)st.st_size;
         return 0;
     }
 
-    // Fallback: allocate GPU-accessible host-visible non-cached WC GTT memory and copy,
-    // then immediately unmap the file VMA so we do not hold duplicate host mappings.
+    // Prefer pure DEVICE_LOCAL (no HOST_VISIBLE / RADEON_FLAG_NO_CPU_ACCESS) via staged DMA upload
+    // so GPU shaders get full un-snooped VRAM/GTT L2-cached read bandwidth on AMD APUs.
+    // Falls back cleanly to HOST_VISIBLE non-cached WC GTT (or Lavapipe HOST_VISIBLE).
     if (bc_alloc_buf(d, map_len,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &b) != 0) {
-        munmap(m, map_len);
-        return -1;
+                     0,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &b) != 0) {
+        if (bc_alloc_buf(d, map_len,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &b) != 0) {
+            munmap(m, map_len);
+            return -1;
+        }
     }
     b->is_readonly = true;
+    int32_t up_rc = 0;
     if (b->mapped) {
         memcpy(b->mapped, m, (size_t)st.st_size);
     } else {
-        munmap(m, map_len);
-        bc_release(bc_handle(b));
-        return bc_fail("mapped buffer could not be host-mapped");
+        up_rc = bc_staging_transfer(d, b, 0, (uint8_t *)m, (size_t)st.st_size, true);
     }
     munmap(m, map_len);
-    fprintf(stderr, "llama-blood-vk: mapped %.1f MiB (copied, mt=%u flags=0x%x)\n",
-            (double)st.st_size / 1048576.0, b->mem_type, d->mem_props.memoryTypes[b->mem_type].propertyFlags);
+    if (up_rc != 0) {
+        bc_release(bc_handle(b));
+        return -1;
+    }
+    fprintf(stderr, "llama-blood-vk: loaded %.1f MiB (%s, mt=%u flags=0x%x)\n",
+            (double)st.st_size / 1048576.0, b->mapped ? "host-copy" : "device-local-dma",
+            b->mem_type, d->mem_props.memoryTypes[b->mem_type].propertyFlags);
     *out_buf = bc_handle(b);
     *out_file_len = (uint64_t)st.st_size;
     return 0;
@@ -895,15 +953,31 @@ int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
     bc_dev *d = bc_get(dev, BC_DEV);
     if (!d) return bc_fail("not a device");
     bc_buf *b = NULL;
-    // Large buffers (KV caches, activations) avoid CPU-cached snooped GTT for full GPU bandwidth.
-    VkMemoryPropertyFlags avoid = len > 65536 ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0;
-    if (bc_alloc_buf(d, len,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, avoid, &b) != 0) {
-        return -1;
+    if (len >= 1048576) {
+        // Large GPU buffers (KV cache, scratch): prefer pure DEVICE_LOCAL, fallback to non-cached WC GTT.
+        if (bc_alloc_buf(d, len, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &b) != 0) {
+            if (bc_alloc_buf(d, len,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &b) != 0) {
+                return -1;
+            }
+        }
+    } else {
+        VkMemoryPropertyFlags avoid = len > 65536 ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0;
+        if (bc_alloc_buf(d, len,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, avoid, &b) != 0) {
+            return -1;
+        }
     }
-    if (b->mapped && len > 0) {
-        memset(b->mapped, 0, len);
+    if (len > 0) {
+        if (b->mapped) {
+            memset(b->mapped, 0, len);
+        } else if (bc_zero_device_buf(d, b) != 0) {
+            bc_release(bc_handle(b));
+            return -1;
+        }
     }
     *out_buf = bc_handle(b);
     return 0;
@@ -915,9 +989,11 @@ int32_t bc_buffer_write(uint64_t buf, uint64_t off, const uint8_t *src, size_t l
     if (off > b->len || len > b->len - off) return bc_fail("buffer write out of range");
     if (b->is_readonly) return bc_fail("a mapped file is read-only");
     if (len == 0) return 0;
-    if (!b->mapped) return bc_fail("buffer is not host-visible");
-    memcpy(b->mapped + off, src, len);
-    return 0;
+    if (b->mapped) {
+        memcpy(b->mapped + off, src, len);
+        return 0;
+    }
+    return bc_staging_transfer(b->dev, b, off, (uint8_t *)src, len, true);
 }
 
 int32_t bc_buffer_read(uint64_t buf, uint64_t off, uint8_t *dst, size_t len) {
@@ -929,9 +1005,11 @@ int32_t bc_buffer_read(uint64_t buf, uint64_t off, uint8_t *dst, size_t len) {
         memcpy(dst, b->file_map + off, len);
         return 0;
     }
-    if (!b->mapped) return bc_fail("buffer is not host-visible");
-    memcpy(dst, b->mapped + off, len);
-    return 0;
+    if (b->mapped) {
+        memcpy(dst, b->mapped + off, len);
+        return 0;
+    }
+    return bc_staging_transfer(b->dev, b, off, dst, len, false);
 }
 
 int32_t bc_buffer_copy(uint64_t dst, uint64_t doff, uint64_t src, uint64_t soff, uint64_t len) {

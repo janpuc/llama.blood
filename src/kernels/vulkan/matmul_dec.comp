@@ -4,12 +4,11 @@
 
 // Quantized decode matmul: Y [M, n_out] = X [M, n_in] * W^T.
 // Compiled per (FMT, M, OUT_TILE, THREADS) via tools/build_vulkan.sh.
-// Matches enc_matmul.blood grid/block geometry and decodes each quantized weight ONCE
-// across all M rows (1, 8, or 16).
-// Optimized for AMD Vega 11 (gfx902 wave64):
-// - M == 1 caches 256-float X chunks in 1 KB LDS (16x fewer global X reads).
-// - Q4_K / Q6_K coalesce all 8 lanes onto 128 contiguous bytes (zero duplicate reads, uvec4 bursts).
-// - S_PER_COL == 8 and S_PER_COL == 16 reduce in registers via subgroupShuffleXor (zero LDS barrier).
+// Zero workgroup barriers in the hot S_PER_COL == 8 path so Vega 11 wave64 hides
+// DDR4 latency across k0 iterations with full memory-level parallelism:
+// - Direct L1-cached Vec4Buf reads of X (8 KB fits 100% in L1/L2, zero LDS sync stalls).
+// - Coalesced 16-byte uvec4 Q4_K and Q6_K loads across 8 lanes (zero duplicate reads).
+// - Register-only subgroupShuffleXor reduction for S_PER_COL == 8 and S_PER_COL == 16.
 
 #ifndef M_ROWS
 #define M_ROWS 1
@@ -24,10 +23,6 @@
 const uint S_PER_COL = THREADS / OUT_TILE; // 8 for r1/r16, 16 or 32 for r8
 
 layout(local_size_x = THREADS, local_size_y = 1, local_size_z = 1) in;
-
-#if M_ROWS == 1 && S_PER_COL == 8
-shared float xs[256];
-#endif
 
 // Reduction scratchpad (only used when subgroup reduction does not cover S_PER_COL).
 shared float red[OUT_TILE * S_PER_COL * M_ROWS];
@@ -93,17 +88,10 @@ void main() {
 
 #if S_PER_COL == 8
     for (uint k0 = 0u; k0 < n_in; k0 += 256u) {
-#if M_ROWS == 1
-        // Cooperatively cache 256 floats of X in 1 KB LDS (2 floats per thread across 128 threads).
-        xs[tid] = F32Buf(x_base + uint64_t(k0 + tid) * 4ul).v[0];
-        xs[tid + 128u] = F32Buf(x_base + uint64_t(k0 + tid + 128u) * 4ul).v[0];
-        barrier();
-#endif
-
 #if defined(FMT_Q4_K)
-        // Coalesced Q4_K: lane sub=0 reads the 16-byte header once and broadcasts to all 8 lanes;
-        // each lane sub=0..7 reads 16 contiguous bytes of qs in 1 uvec4 burst (zero duplicate reads).
+        // Issue both header and 16-byte qs loads back-to-back before unpacking to maximize VMEM MLP.
         uint64_t b = w_row + uint64_t(k0 / 256u) * 144ul;
+        uvec4 qv = UVec4Buf(b + 16ul + uint64_t(sub) * 16ul).v[0];
         uvec4 hdr;
         if (gl_SubgroupSize >= 8u) {
             if (sub == 0u) hdr = UVec4Buf(b).v[0];
@@ -113,11 +101,15 @@ void main() {
         } else {
             hdr = UVec4Buf(b).v[0];
         }
-        vec2 dm = unpackHalf2x16(hdr.x);
+
         uint pair = sub >> 1u;
         uint off16 = 16u * (sub & 1u);
         uint j_lo = 2u * pair;
         uint j_hi = j_lo + 1u;
+        uint x_lo = k0 + 32u * j_lo + off16;
+        uint x_hi = k0 + 32u * j_hi + off16;
+
+        vec2 dm = unpackHalf2x16(hdr.x);
         uint ls_lo, lm_lo, ls_hi, lm_hi;
         q4k_scale_min(hdr.y, hdr.z, hdr.w, j_lo, ls_lo, lm_lo);
         q4k_scale_min(hdr.y, hdr.z, hdr.w, j_hi, ls_hi, lm_hi);
@@ -126,7 +118,6 @@ void main() {
         float d_hi = dm.x * float(ls_hi);
         float m_hi = dm.y * float(lm_hi);
 
-        uvec4 qv = UVec4Buf(b + 16ul + uint64_t(sub) * 16ul).v[0];
         vec4 ql0 = u32_to_u8_vec4(qv.x & 0x0F0F0F0Fu);
         vec4 ql1 = u32_to_u8_vec4(qv.y & 0x0F0F0F0Fu);
         vec4 ql2 = u32_to_u8_vec4(qv.z & 0x0F0F0F0Fu);
@@ -136,28 +127,10 @@ void main() {
         vec4 qh2 = u32_to_u8_vec4((qv.z >> 4u) & 0x0F0F0F0Fu);
         vec4 qh3 = u32_to_u8_vec4((qv.w >> 4u) & 0x0F0F0F0Fu);
 
-        uint x_lo = 32u * j_lo + off16;
-        uint x_hi = 32u * j_hi + off16;
-#if M_ROWS == 1
-        vec4 xl0 = vec4(xs[x_lo + 0u],  xs[x_lo + 1u],  xs[x_lo + 2u],  xs[x_lo + 3u]);
-        vec4 xl1 = vec4(xs[x_lo + 4u],  xs[x_lo + 5u],  xs[x_lo + 6u],  xs[x_lo + 7u]);
-        vec4 xl2 = vec4(xs[x_lo + 8u],  xs[x_lo + 9u],  xs[x_lo + 10u], xs[x_lo + 11u]);
-        vec4 xl3 = vec4(xs[x_lo + 12u], xs[x_lo + 13u], xs[x_lo + 14u], xs[x_lo + 15u]);
-        vec4 xh0 = vec4(xs[x_hi + 0u],  xs[x_hi + 1u],  xs[x_hi + 2u],  xs[x_hi + 3u]);
-        vec4 xh1 = vec4(xs[x_hi + 4u],  xs[x_hi + 5u],  xs[x_hi + 6u],  xs[x_hi + 7u]);
-        vec4 xh2 = vec4(xs[x_hi + 8u],  xs[x_hi + 9u],  xs[x_hi + 10u], xs[x_hi + 11u]);
-        vec4 xh3 = vec4(xs[x_hi + 12u], xs[x_hi + 13u], xs[x_hi + 14u], xs[x_hi + 15u]);
-        float sq_lo = dot(xl0, ql0) + dot(xl1, ql1) + dot(xl2, ql2) + dot(xl3, ql3);
-        float sx_lo = dot((xl0 + xl1) + (xl2 + xl3), vec4(1.0));
-        float sq_hi = dot(xh0, qh0) + dot(xh1, qh1) + dot(xh2, qh2) + dot(xh3, qh3);
-        float sx_hi = dot((xh0 + xh1) + (xh2 + xh3), vec4(1.0));
-        acc[0] = fma(d_lo, sq_lo, fma(-m_lo, sx_lo, acc[0]));
-        acc[0] = fma(d_hi, sq_hi, fma(-m_hi, sx_hi, acc[0]));
-#else
         for (uint m = 0u; m < M_ROWS; m++) {
             uint64_t rbase = x_base + uint64_t(m) * uint64_t(n_in) * 4ul;
-            Vec4Buf xrl = Vec4Buf(rbase + uint64_t(k0 + x_lo) * 4ul);
-            Vec4Buf xrh = Vec4Buf(rbase + uint64_t(k0 + x_hi) * 4ul);
+            Vec4Buf xrl = Vec4Buf(rbase + uint64_t(x_lo) * 4ul);
+            Vec4Buf xrh = Vec4Buf(rbase + uint64_t(x_hi) * 4ul);
             vec4 xl0 = xrl.v[0], xl1 = xrl.v[1], xl2 = xrl.v[2], xl3 = xrl.v[3];
             vec4 xh0 = xrh.v[0], xh1 = xrh.v[1], xh2 = xrh.v[2], xh3 = xrh.v[3];
             float sq_lo = dot(xl0, ql0) + dot(xl1, ql1) + dot(xl2, ql2) + dot(xl3, ql3);
@@ -167,10 +140,7 @@ void main() {
             acc[m] = fma(d_lo, sq_lo, fma(-m_lo, sx_lo, acc[m]));
             acc[m] = fma(d_hi, sq_hi, fma(-m_hi, sx_hi, acc[m]));
         }
-#endif
 #elif defined(FMT_Q6_K)
-        // Coalesced Q6_K: each lane sub=0..7 reads 16 contiguous bytes of ql[16*sub..+15]
-        // and 16 contiguous bytes of qh (zero duplicate ql reads).
         uint64_t b = w_row + uint64_t(k0 / 256u) * 210ul;
         uint h = sub >> 2u;
         uint r = sub & 3u;
@@ -180,6 +150,13 @@ void main() {
         uint off16 = 16u * half16;
         uint hsh_lo = 2u * s_lo;
         uint hsh_hi = 2u * s_hi;
+
+        uint64_t ql_b = b + uint64_t(16u * sub);
+        uint64_t qh_b = b + 128ul + uint64_t(32u * h + off16);
+        uint ql0 = U32A2(ql_b + 0ul).v[0], ql1 = U32A2(ql_b + 4ul).v[0];
+        uint ql2 = U32A2(ql_b + 8ul).v[0], ql3 = U32A2(ql_b + 12ul).v[0];
+        uint qh0 = U32A2(qh_b + 0ul).v[0], qh1 = U32A2(qh_b + 4ul).v[0];
+        uint qh2 = U32A2(qh_b + 8ul).v[0], qh3 = U32A2(qh_b + 12ul).v[0];
 
         float d_base;
         if (gl_SubgroupSize >= 8u) {
@@ -191,13 +168,6 @@ void main() {
         float sc_lo = d_base * float(load_i8(b + 192ul + uint64_t(8u * h + 2u * s_lo + half16)));
         float sc_hi = d_base * float(load_i8(b + 192ul + uint64_t(8u * h + 2u * s_hi + half16)));
 
-        uint64_t ql_b = b + uint64_t(16u * sub);
-        uint64_t qh_b = b + 128ul + uint64_t(32u * h + off16);
-        uint ql0 = U32A2(ql_b + 0ul).v[0], ql1 = U32A2(ql_b + 4ul).v[0];
-        uint ql2 = U32A2(ql_b + 8ul).v[0], ql3 = U32A2(ql_b + 12ul).v[0];
-        uint qh0 = U32A2(qh_b + 0ul).v[0], qh1 = U32A2(qh_b + 4ul).v[0];
-        uint qh2 = U32A2(qh_b + 8ul).v[0], qh3 = U32A2(qh_b + 12ul).v[0];
-
         vec4 wl0 = u32_to_u8_vec4((ql0 & 0x0F0F0F0Fu) | (((qh0 >> hsh_lo) & 0x03030303u) << 4u));
         vec4 wl1 = u32_to_u8_vec4((ql1 & 0x0F0F0F0Fu) | (((qh1 >> hsh_lo) & 0x03030303u) << 4u));
         vec4 wl2 = u32_to_u8_vec4((ql2 & 0x0F0F0F0Fu) | (((qh2 >> hsh_lo) & 0x03030303u) << 4u));
@@ -207,28 +177,12 @@ void main() {
         vec4 wh2 = u32_to_u8_vec4(((ql2 >> 4u) & 0x0F0F0F0Fu) | (((qh2 >> hsh_hi) & 0x03030303u) << 4u));
         vec4 wh3 = u32_to_u8_vec4(((ql3 >> 4u) & 0x0F0F0F0Fu) | (((qh3 >> hsh_hi) & 0x03030303u) << 4u));
 
-        uint x_lo = 128u * h + 32u * s_lo + off16;
-        uint x_hi = 128u * h + 32u * s_hi + off16;
-#if M_ROWS == 1
-        vec4 xl0 = vec4(xs[x_lo + 0u],  xs[x_lo + 1u],  xs[x_lo + 2u],  xs[x_lo + 3u]);
-        vec4 xl1 = vec4(xs[x_lo + 4u],  xs[x_lo + 5u],  xs[x_lo + 6u],  xs[x_lo + 7u]);
-        vec4 xl2 = vec4(xs[x_lo + 8u],  xs[x_lo + 9u],  xs[x_lo + 10u], xs[x_lo + 11u]);
-        vec4 xl3 = vec4(xs[x_lo + 12u], xs[x_lo + 13u], xs[x_lo + 14u], xs[x_lo + 15u]);
-        vec4 xh0 = vec4(xs[x_hi + 0u],  xs[x_hi + 1u],  xs[x_hi + 2u],  xs[x_hi + 3u]);
-        vec4 xh1 = vec4(xs[x_hi + 4u],  xs[x_hi + 5u],  xs[x_hi + 6u],  xs[x_hi + 7u]);
-        vec4 xh2 = vec4(xs[x_hi + 8u],  xs[x_hi + 9u],  xs[x_hi + 10u], xs[x_hi + 11u]);
-        vec4 xh3 = vec4(xs[x_hi + 12u], xs[x_hi + 13u], xs[x_hi + 14u], xs[x_hi + 15u]);
-        float sq_lo = dot(xl0, wl0) + dot(xl1, wl1) + dot(xl2, wl2) + dot(xl3, wl3);
-        float sx_lo = dot((xl0 + xl1) + (xl2 + xl3), vec4(1.0));
-        float sq_hi = dot(xh0, wh0) + dot(xh1, wh1) + dot(xh2, wh2) + dot(xh3, wh3);
-        float sx_hi = dot((xh0 + xh1) + (xh2 + xh3), vec4(1.0));
-        acc[0] = fma(sc_lo, fma(-32.0, sx_lo, sq_lo), acc[0]);
-        acc[0] = fma(sc_hi, fma(-32.0, sx_hi, sq_hi), acc[0]);
-#else
+        uint x_lo = k0 + 128u * h + 32u * s_lo + off16;
+        uint x_hi = k0 + 128u * h + 32u * s_hi + off16;
         for (uint m = 0u; m < M_ROWS; m++) {
             uint64_t rbase = x_base + uint64_t(m) * uint64_t(n_in) * 4ul;
-            Vec4Buf xrl = Vec4Buf(rbase + uint64_t(k0 + x_lo) * 4ul);
-            Vec4Buf xrh = Vec4Buf(rbase + uint64_t(k0 + x_hi) * 4ul);
+            Vec4Buf xrl = Vec4Buf(rbase + uint64_t(x_lo) * 4ul);
+            Vec4Buf xrh = Vec4Buf(rbase + uint64_t(x_hi) * 4ul);
             vec4 xl0 = xrl.v[0], xl1 = xrl.v[1], xl2 = xrl.v[2], xl3 = xrl.v[3];
             vec4 xh0 = xrh.v[0], xh1 = xrh.v[1], xh2 = xrh.v[2], xh3 = xrh.v[3];
             float sq_lo = dot(xl0, wl0) + dot(xl1, wl1) + dot(xl2, wl2) + dot(xl3, wl3);
@@ -238,7 +192,6 @@ void main() {
             acc[m] = fma(sc_lo, fma(-32.0, sx_lo, sq_lo), acc[m]);
             acc[m] = fma(sc_hi, fma(-32.0, sx_hi, sq_hi), acc[m]);
         }
-#endif
 #elif defined(FMT_Q8_0)
         uint k = k0 + sub * 32u;
         uint64_t b = w_row + uint64_t(k / 32u) * 34ul;
@@ -250,18 +203,11 @@ void main() {
             uint q1 = U32A2(b + 6ul + uint64_t(8u * part)).v[0];
             vec4 w0 = u32_to_i8_vec4(q0);
             vec4 w1 = u32_to_i8_vec4(q1);
-#if M_ROWS == 1
-            uint xi = sub * 32u + 8u * part;
-            vec4 x0 = vec4(xs[xi + 0u], xs[xi + 1u], xs[xi + 2u], xs[xi + 3u]);
-            vec4 x1 = vec4(xs[xi + 4u], xs[xi + 5u], xs[xi + 6u], xs[xi + 7u]);
-            sq[0] += dot(x0, w0) + dot(x1, w1);
-#else
             uint xk = k + 8u * part;
             for (uint m = 0u; m < M_ROWS; m++) {
                 Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
                 sq[m] += dot(xr.v[0], w0) + dot(xr.v[1], w1);
             }
-#endif
         }
         for (uint m = 0u; m < M_ROWS; m++) acc[m] = fma(d, sq[m], acc[m]);
 #elif defined(FMT_Q4_0)
@@ -274,21 +220,6 @@ void main() {
         vec4 ql2 = u32_to_u8_vec4(u2 & 0x0F0F0F0Fu), ql3 = u32_to_u8_vec4(u3 & 0x0F0F0F0Fu);
         vec4 qh0 = u32_to_u8_vec4((u0 >> 4u) & 0x0F0F0F0Fu), qh1 = u32_to_u8_vec4((u1 >> 4u) & 0x0F0F0F0Fu);
         vec4 qh2 = u32_to_u8_vec4((u2 >> 4u) & 0x0F0F0F0Fu), qh3 = u32_to_u8_vec4((u3 >> 4u) & 0x0F0F0F0Fu);
-#if M_ROWS == 1
-        uint xi = sub * 32u;
-        vec4 x0 = vec4(xs[xi+0u],  xs[xi+1u],  xs[xi+2u],  xs[xi+3u]);
-        vec4 x1 = vec4(xs[xi+4u],  xs[xi+5u],  xs[xi+6u],  xs[xi+7u]);
-        vec4 x2 = vec4(xs[xi+8u],  xs[xi+9u],  xs[xi+10u], xs[xi+11u]);
-        vec4 x3 = vec4(xs[xi+12u], xs[xi+13u], xs[xi+14u], xs[xi+15u]);
-        vec4 x4 = vec4(xs[xi+16u], xs[xi+17u], xs[xi+18u], xs[xi+19u]);
-        vec4 x5 = vec4(xs[xi+20u], xs[xi+21u], xs[xi+22u], xs[xi+23u]);
-        vec4 x6 = vec4(xs[xi+24u], xs[xi+25u], xs[xi+26u], xs[xi+27u]);
-        vec4 x7 = vec4(xs[xi+28u], xs[xi+29u], xs[xi+30u], xs[xi+31u]);
-        float sq = dot(x0, ql0) + dot(x1, ql1) + dot(x2, ql2) + dot(x3, ql3)
-                 + dot(x4, qh0) + dot(x5, qh1) + dot(x6, qh2) + dot(x7, qh3);
-        float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.0));
-        acc[0] = fma(d, fma(-8.0, sx, sq), acc[0]);
-#else
         for (uint m = 0u; m < M_ROWS; m++) {
             Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(k)) * 4ul);
             vec4 x0 = xr.v[0], x1 = xr.v[1], x2 = xr.v[2], x3 = xr.v[3];
@@ -298,7 +229,6 @@ void main() {
             float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.0));
             acc[m] = fma(d, fma(-8.0, sx, sq), acc[m]);
         }
-#endif
 #elif defined(FMT_Q4_1)
         uint k = k0 + sub * 32u;
         uint64_t b = w_row + uint64_t(k / 32u) * 20ul;
@@ -309,21 +239,6 @@ void main() {
         vec4 ql2 = u32_to_u8_vec4(u2 & 0x0F0F0F0Fu), ql3 = u32_to_u8_vec4(u3 & 0x0F0F0F0Fu);
         vec4 qh0 = u32_to_u8_vec4((u0 >> 4u) & 0x0F0F0F0Fu), qh1 = u32_to_u8_vec4((u1 >> 4u) & 0x0F0F0F0Fu);
         vec4 qh2 = u32_to_u8_vec4((u2 >> 4u) & 0x0F0F0F0Fu), qh3 = u32_to_u8_vec4((u3 >> 4u) & 0x0F0F0F0Fu);
-#if M_ROWS == 1
-        uint xi = sub * 32u;
-        vec4 x0 = vec4(xs[xi+0u],  xs[xi+1u],  xs[xi+2u],  xs[xi+3u]);
-        vec4 x1 = vec4(xs[xi+4u],  xs[xi+5u],  xs[xi+6u],  xs[xi+7u]);
-        vec4 x2 = vec4(xs[xi+8u],  xs[xi+9u],  xs[xi+10u], xs[xi+11u]);
-        vec4 x3 = vec4(xs[xi+12u], xs[xi+13u], xs[xi+14u], xs[xi+15u]);
-        vec4 x4 = vec4(xs[xi+16u], xs[xi+17u], xs[xi+18u], xs[xi+19u]);
-        vec4 x5 = vec4(xs[xi+20u], xs[xi+21u], xs[xi+22u], xs[xi+23u]);
-        vec4 x6 = vec4(xs[xi+24u], xs[xi+25u], xs[xi+26u], xs[xi+27u]);
-        vec4 x7 = vec4(xs[xi+28u], xs[xi+29u], xs[xi+30u], xs[xi+31u]);
-        float sq = dot(x0, ql0) + dot(x1, ql1) + dot(x2, ql2) + dot(x3, ql3)
-                 + dot(x4, qh0) + dot(x5, qh1) + dot(x6, qh2) + dot(x7, qh3);
-        float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.0));
-        acc[0] = fma(dm.x, sq, fma(dm.y, sx, acc[0]));
-#else
         for (uint m = 0u; m < M_ROWS; m++) {
             Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(k)) * 4ul);
             vec4 x0 = xr.v[0], x1 = xr.v[1], x2 = xr.v[2], x3 = xr.v[3];
@@ -333,7 +248,6 @@ void main() {
             float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.0));
             acc[m] = fma(dm.x, sq, fma(dm.y, sx, acc[m]));
         }
-#endif
 #else
         uint k = k0 + sub * 32u;
         for (uint part = 0u; part < 4u; part++) {
@@ -341,22 +255,12 @@ void main() {
             decode8_fmt(w_row, k, part, w);
             vec4 w0 = vec4(w[0], w[1], w[2], w[3]);
             vec4 w1 = vec4(w[4], w[5], w[6], w[7]);
-#if M_ROWS == 1
-            uint xi = sub * 32u + 8u * part;
-            vec4 x0 = vec4(xs[xi+0u], xs[xi+1u], xs[xi+2u], xs[xi+3u]);
-            vec4 x1 = vec4(xs[xi+4u], xs[xi+5u], xs[xi+6u], xs[xi+7u]);
-            acc[0] += dot(x0, w0) + dot(x1, w1);
-#else
             uint xk = k + 8u * part;
             for (uint m = 0u; m < M_ROWS; m++) {
                 Vec4Buf xr = Vec4Buf(x_base + (uint64_t(m) * uint64_t(n_in) + uint64_t(xk)) * 4ul);
                 acc[m] += dot(xr.v[0], w0) + dot(xr.v[1], w1);
             }
-#endif
         }
-#endif
-#if M_ROWS == 1
-        barrier();
 #endif
     }
 
