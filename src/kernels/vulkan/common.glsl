@@ -174,20 +174,21 @@ void decode8_bf16(uint64_t row, uint k, uint part, out float w[8]) {
 }
 
 // NumPy-compatible Cody-Waite float32 cos/sin for exact RoPE rounding parity.
+// `precise` emits SPIR-V NoContraction so products and sums never fuse differently from NumPy.
 vec2 np_cos_sin(float x) {
-    float q = roundEven(x * uintBitsToFloat(0x3f22f983u)); // 0x1.45f306p-1
-    float r = fma(q, -uintBitsToFloat(0x3fc90fd8u), x);    // -0x1.921fb0p+00
-    r = fma(q, -uintBitsToFloat(0x34a8885au), r);          // -0x1.5110b4p-22
-    r = fma(q, -uintBitsToFloat(0x27c234c4u), r);          // -0x1.846988p-48
-    float r2 = r * r;
-    float cp = fma(uintBitsToFloat(0x37cc730bu), r2, -uintBitsToFloat(0x3ab6036eu));
+    precise float q = roundEven(x * uintBitsToFloat(0x3f22f983u)); // 0x1.45f306p-1
+    precise float r = fma(q, -uintBitsToFloat(0x3fc90fd8u), x);    // -0x1.921fb0p+00
+    r = fma(q, -uintBitsToFloat(0x34a8885au), r);                  // -0x1.5110b4p-22
+    r = fma(q, -uintBitsToFloat(0x27c234c4u), r);                  // -0x1.846988p-48
+    precise float r2 = r * r;
+    precise float cp = fma(uintBitsToFloat(0x37cc730bu), r2, -uintBitsToFloat(0x3ab6036eu));
     cp = fma(cp, r2, uintBitsToFloat(0x3d2aaa9eu));
     cp = fma(cp, r2, -0.5);
     cp = fma(cp, r2, 1.0);
-    float sp = fma(uintBitsToFloat(0x363e9ddeu), r2, -uintBitsToFloat(0x395035ddu));
+    precise float sp = fma(uintBitsToFloat(0x363e9ddeu), r2, -uintBitsToFloat(0x395035ddu));
     sp = fma(sp, r2, uintBitsToFloat(0x3c0888cdu));
     sp = fma(sp, r2, -uintBitsToFloat(0x3e2aaaabu));
-    sp = fma(sp, r2, 0.0);
+    sp = sp * r2;
     sp = fma(sp, r, r);
     int iq = int(roundEven(q));
     int ic = iq + 1;
@@ -199,12 +200,15 @@ vec2 np_cos_sin(float x) {
 }
 
 vec2 rot_pair(float a, float b, float f, uint pos) {
-    vec2 cs = np_cos_sin(float(pos) * f);
+    precise float angle = float(pos) * f;
+    vec2 cs = np_cos_sin(angle);
     float c = cs.x;
     float s = cs.y;
-    float ac = fma(a, c, 0.0);
-    float bs = fma(b, s, 0.0);
-    float as = fma(a, s, 0.0);
-    float bc = fma(b, c, 0.0);
-    return vec2(ac - bs, as + bc);
+    precise float ac = a * c;
+    precise float bs = b * s;
+    precise float as = a * s;
+    precise float bc = b * c;
+    precise float rx = ac - bs;
+    precise float ry = as + bc;
+    return vec2(rx, ry);
 }

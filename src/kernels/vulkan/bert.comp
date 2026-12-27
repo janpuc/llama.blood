@@ -29,7 +29,7 @@ void main() {
 
 #if defined(OP_LAYER_NORM)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-shared float part[32];
+shared float part[64];
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -52,7 +52,8 @@ void main() {
     if (subgroupElect()) part[gl_SubgroupID] = sum;
     barrier();
     if (gl_SubgroupID == 0u) {
-        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        float s = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) s += part[i];
         s = subgroupAdd(s);
         if (gl_SubgroupInvocationID == 0u) part[0] = s / float(n_embd);
     }
@@ -69,7 +70,8 @@ void main() {
     if (subgroupElect()) part[gl_SubgroupID] = var_sum;
     barrier();
     if (gl_SubgroupID == 0u) {
-        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        float s = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) s += part[i];
         s = subgroupAdd(s);
         if (gl_SubgroupInvocationID == 0u) part[0] = inversesqrt(s / float(n_embd) + eps);
     }
@@ -89,7 +91,7 @@ void main() {
 
 #if defined(OP_ADD_LAYER_NORM)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-shared float part[32];
+shared float part[64];
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -113,7 +115,8 @@ void main() {
     if (subgroupElect()) part[gl_SubgroupID] = sum;
     barrier();
     if (gl_SubgroupID == 0u) {
-        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        float s = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) s += part[i];
         s = subgroupAdd(s);
         if (gl_SubgroupInvocationID == 0u) part[0] = s / float(n_embd);
     }
@@ -130,7 +133,8 @@ void main() {
     if (subgroupElect()) part[gl_SubgroupID] = var_sum;
     barrier();
     if (gl_SubgroupID == 0u) {
-        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        float s = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) s += part[i];
         s = subgroupAdd(s);
         if (gl_SubgroupInvocationID == 0u) part[0] = inversesqrt(s / float(n_embd) + eps);
     }
@@ -172,7 +176,7 @@ void main() {
 // Bidirectional multi-head self-attention for head_dim = 64 (exact 1 wave64 on AMD Vega 11).
 // Grid: (n_heads, n_tokens, 1), Block: (64, 1, 1). Zero N^2 attention score buffer!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-shared float dot_part[4];
+shared float dot_part[16];
 
 void main() {
     uint d = gl_LocalInvocationID.x;

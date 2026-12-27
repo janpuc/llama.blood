@@ -64,7 +64,7 @@ void main() {
 
 #if defined(OP_RMS_NORM)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-shared float part[32];
+shared float part[64];
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -85,7 +85,10 @@ void main() {
     if (subgroupElect()) part[gl_SubgroupID] = sum;
     barrier();
     if (gl_SubgroupID == 0u) {
-        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        float s = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            s += part[i];
+        }
         s = subgroupAdd(s);
         if (gl_SubgroupInvocationID == 0u) part[0] = s;
     }
@@ -103,7 +106,7 @@ void main() {
 
 #if defined(OP_ADD_RMS_NORM)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-shared float part[32];
+shared float part[64];
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -126,7 +129,10 @@ void main() {
     if (subgroupElect()) part[gl_SubgroupID] = sum;
     barrier();
     if (gl_SubgroupID == 0u) {
-        float s = gl_SubgroupInvocationID < gl_NumSubgroups ? part[gl_SubgroupInvocationID] : 0.0;
+        float s = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            s += part[i];
+        }
         s = subgroupAdd(s);
         if (gl_SubgroupInvocationID == 0u) part[0] = s;
     }
@@ -203,10 +209,12 @@ void main() {
     uint row_base = U32Buf(pc.ptr[6]).v[gy];
     vec2 r = rot_pair(F32Buf(pc.ptr[0] + src_b).v[0], F32Buf(pc.ptr[0] + src_b + step_f).v[0], f, pos);
     uint64_t dst_b = (uint64_t(row_base) + uint64_t(g) * uint64_t(head_stride) + uint64_t(d)) * 2ul;
-    F16Buf(pc.ptr[2] + dst_b).v[0] = float16_t(r.x);
-    F16Buf(pc.ptr[2] + dst_b + step_h).v[0] = float16_t(r.y);
-    F16Buf(pc.ptr[3] + dst_b).v[0] = float16_t(F32Buf(pc.ptr[1] + src_b).v[0]);
-    F16Buf(pc.ptr[3] + dst_b + step_h).v[0] = float16_t(F32Buf(pc.ptr[1] + src_b + step_f).v[0]);
+    uint pk = packHalf2x16(r);
+    uint pv = packHalf2x16(vec2(F32Buf(pc.ptr[1] + src_b).v[0], F32Buf(pc.ptr[1] + src_b + step_f).v[0]));
+    U16Buf(pc.ptr[2] + dst_b).v[0] = uint16_t(pk & 0xFFFFu);
+    U16Buf(pc.ptr[2] + dst_b + step_h).v[0] = uint16_t(pk >> 16u);
+    U16Buf(pc.ptr[3] + dst_b).v[0] = uint16_t(pv & 0xFFFFu);
+    U16Buf(pc.ptr[3] + dst_b + step_h).v[0] = uint16_t(pv >> 16u);
 }
 #endif
 
@@ -236,8 +244,8 @@ void main() {
 
 #if defined(OP_ARGMAX)
 layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
-shared float pv[64];
-shared uint pi[64];
+shared float pv[256];
+shared uint pi[256];
 
 void better(inout float bv, inout uint bi, float v, uint i) {
     if (v > bv || (v == bv && i < bi)) {
@@ -261,7 +269,7 @@ void main() {
         better(bv, bi, v.z, base + 2u);
         better(bv, bi, v.w, base + 3u);
     }
-    // Subgroup argmax reduction (works identically on wave32 and wave64).
+    // Subgroup argmax reduction (works identically on wave4/8/32/64).
     float smax = subgroupMax(bv);
     uint cand = (bv == smax) ? bi : 0xFFFFFFFFu;
     uint smin_i = subgroupMin(cand);
@@ -271,9 +279,11 @@ void main() {
     }
     barrier();
     if (gl_SubgroupID == 0u) {
-        bool live = gl_SubgroupInvocationID < gl_NumSubgroups;
-        bv = live ? pv[gl_SubgroupInvocationID] : -FLT_MAX_VAL;
-        bi = live ? pi[gl_SubgroupInvocationID] : 0xFFFFFFFFu;
+        bv = -FLT_MAX_VAL;
+        bi = 0xFFFFFFFFu;
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            better(bv, bi, pv[i], pi[i]);
+        }
         float gmax = subgroupMax(bv);
         uint gcand = (bv == gmax) ? bi : 0xFFFFFFFFu;
         uint gmin_i = subgroupMin(gcand);
