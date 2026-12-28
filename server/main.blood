@@ -25,6 +25,11 @@ priv struct Flags {
     pooling: str
     metrics: bool
     kv_q8: bool
+    worker: bool
+    layer_start: u32
+    layer_end: u32
+    health_port: u16
+    peers: Vec<str>
 }
 
 priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError } {
@@ -39,6 +44,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
         model: "", host: "127.0.0.1", port: 8080, ctx: 8192, ubatch: 0, tail: 1024, agents: 16,
         alias: "", template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20,
         sleep_idle_s: 0, embedding: false, reranking: false, pooling: "", metrics: false, kv_q8: false,
+        worker: false, layer_start: 0, layer_end: 0, health_port: 8081, peers: [],
     }
     let i: u64 = 0
     if !args[0].starts_with("-") {
@@ -54,6 +60,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--reranking" => { f.reranking = true; continue }
             "--metrics" => { f.metrics = true; continue }
             "--kv-q8" => { f.kv_q8 = true; continue }
+            "--worker" => { f.worker = true; continue }
             "--cont-batching" => { continue }
             _ => {}
         }
@@ -75,6 +82,15 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--kv-cache-size" => f.kv_gb = number(a, v, 1, 1_000_000)?
             "--sleep-idle-seconds" => f.sleep_idle_s = number(a, v, 0, 1_000_000)?
             "--pooling" => f.pooling = v
+            "--layer-start" => f.layer_start = number(a, v, 0, 1024)?
+            "--layer-end" => f.layer_end = number(a, v, 0, 1024)?
+            "--health-port" => f.health_port = number(a, v, 0, 65535)?.to_u16()
+            "--peers" => {
+                for part in std.text.split(v, ",") {
+                    let s = std.text.trim(part)
+                    if !s.is_empty() { f.peers.push(s.clone()) }
+                }
+            }
             "--cache-type-k" | "--cache-type-v" => {
                 if v.starts_with("q8") || v.starts_with("q4") { f.kv_q8 = true }
             }
@@ -126,8 +142,16 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
 }
 
 pub fn Engine.open_ex(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64, kv_q8: bool) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    Engine.open_shard(path, ctx, tail, agents, template, no_think, kv_dir, kv_limit, kv_reserve, kv_q8, 0u32, 0u32, [])
+}
+
+pub fn Engine.open_shard(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64, kv_q8: bool, layer_start: u32, layer_end: u32, peers: [str]) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     let g = bcpp.Gpu.open()?
-    let m = bcpp.Model.open(g, path)?
+    let m = if layer_start > 0 || layer_end > 0 {
+        bcpp.Model.open_shard(g, path.clone(), layer_start, layer_end)?
+    } else {
+        bcpp.Model.open(g, path.clone())?
+    }
     let tok = bcpp.Tokenizer.from_head(m.head)?
     tok.check_model(m.config.n_vocab)?
     let style = bcpp.chat_style_for(m.head, template)?
@@ -135,15 +159,29 @@ pub fn Engine.open_ex(path: str, ctx: u32, tail: u32, agents: u32, template: str
     let most = if trained > 0 { std.num.min(ctx, trained) } else { ctx }
     let gr = bcpp.Graph.open_ex(g, m, most, tail, agents, kv_q8)?
     gr.open_row_sizes()?
+    if peers.len() > 0 {
+        gr.attach_peers(peers, 120u32)?
+    }
     let widest: u64 = 1
     for t in tok.vocab { widest = std.num.max(widest, t.len()) }
-    let kv = if kv_dir.is_empty() { KvStore.off() } else { open_kv(g, m, kv_dir, kv_limit, kv_reserve)? }
+    let kv = if kv_dir.is_empty() || peers.len() > 0 { KvStore.off() } else { open_kv(g, m, kv_dir, kv_limit, kv_reserve)? }
     if kv.on() && gr.kv_bytes(KV_BLOCK) != kv.shape.payload() { fail bcpp.GpuError { message: "kv cache: block size does not match the graph" } }
     Engine {
         host: Host { tok: move tok, style: style, model: model_name(path), no_think: no_think, ctx: most, widest: widest },
         gens: [], shared: [], gr: move gr, slots: Vec.filled(agents.to_u64(), 0u64), tail: tail, trained: trained, steps: 1, boot: std.perf.now_ns(),
         kv: move kv, kv_keys: [], kv_saved: 0, kv_probed: false,
     }
+}
+
+priv fn serve_worker(f: Flags) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let m = bcpp.Model.open_shard(g, f.model.clone(), f.layer_start, f.layer_end)?
+    let trained = m.config.context_length
+    let most = if trained > 0 { std.num.min(f.ctx, trained) } else { f.ctx }
+    let gr = bcpp.Graph.open_ex(g, m, most, f.tail, f.agents, f.kv_q8)?
+    gr.open_row_sizes()?
+    gr.set_sleep_path(f.model.clone())
+    bcpp.run_worker(mut gr, f.host.clone(), f.port.to_u32(), f.health_port.to_u32())?
 }
 
 priv fn serve_bert(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
@@ -167,6 +205,10 @@ priv fn serve_bert(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.Gp
 }
 
 priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
+    if f.worker {
+        serve_worker(f)?
+        return
+    }
     let head = bcpp.read_head_file(f.model)?
     if bcpp.is_bert_gguf(head) {
         serve_bert(f)?
@@ -175,13 +217,14 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     // Free disk space a save leaves, in GB. Only tests change it.
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
-    let en = Engine.open_ex(f.model, f.ctx, f.tail, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve, f.kv_q8)?
+    let en = Engine.open_shard(f.model, f.ctx, f.tail, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve, f.kv_q8, f.layer_start, f.layer_end, f.peers)?
     if !f.alias.is_empty() { en.host.model = f.alias.clone() }
     en.gr.set_sleep_path(f.model.clone())
     en.sleep_idle_s = f.sleep_idle_s
     en.last_active_s = std.sys.Clock.wall().ns / 1_000_000_000
     let kv_tag = if f.kv_q8 { ", kv=q8" } else { "" }
-    let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once$kv_tag"
+    let sh_tag = if f.peers.len() > 0 { ", fabric=${f.peers.len() + 1} stages" } else { "" }
+    let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once$kv_tag$sh_tag"
     let state = std.sync.Shared.new_mutex<Engine>(move en)
     defer std.sync.Shared.release_mutex<Engine>(move state)
     let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?

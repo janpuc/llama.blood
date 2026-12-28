@@ -235,3 +235,99 @@ void main() {
     F32Buf(pc.ptr[3] + q_off).v[0] = z > 0.0 ? (o / z) : 0.0;
 }
 #endif
+
+#if defined(OP_BERT_EMBED_ADD_BATCH)
+// Batched position + token_type add: row i looks up pos = pos_ids[i] in position_embd.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    uint n_embd = pc.u[0];
+    uint n_rows = pc.u[1];
+    if (j >= n_embd || row >= n_rows) return;
+    uint pos = U32Buf(pc.ptr[3] + uint64_t(row) * 4ul).v[0];
+    uint64_t x_off = (uint64_t(row) * uint64_t(n_embd) + uint64_t(j)) * 4ul;
+    uint64_t p_off = (uint64_t(pos) * uint64_t(n_embd) + uint64_t(j)) * 4ul;
+    float x = F32Buf(pc.ptr[0] + x_off).v[0];
+    float pv = F32Buf(pc.ptr[1] + p_off).v[0];
+    float tt = F32Buf(pc.ptr[2] + uint64_t(j) * 4ul).v[0];
+    F32Buf(pc.ptr[0] + x_off).v[0] = x + pv + tt;
+}
+#endif
+
+#if defined(OP_ATTN_BIDIR_BATCH)
+// Batched bidirectional multi-head self-attention for packed variable-length sequences.
+// ptr[4] holds [seq_start, seq_end] u32 pairs per token row so sequences never cross-attend.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared float dot_part[16];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint qi = gl_WorkGroupID.y;
+
+    uint n_heads = pc.u[1];
+    uint head_dim = pc.u[2]; // 64
+    float scale = uintBitsToFloat(pc.u[3]);
+
+    uint seq_start = U32Buf(pc.ptr[4] + uint64_t(qi * 2u) * 4ul).v[0];
+    uint seq_end   = U32Buf(pc.ptr[4] + uint64_t(qi * 2u + 1u) * 4ul).v[0];
+
+    uint stride = n_heads * head_dim;
+    uint64_t q_off = (uint64_t(qi) * uint64_t(stride) + uint64_t(h * head_dim + d)) * 4ul;
+    float qv = F32Buf(pc.ptr[0] + q_off).v[0] * scale;
+
+    uint64_t k_base = pc.ptr[1] + uint64_t(h * head_dim + d) * 4ul;
+    uint64_t v_base = pc.ptr[2] + uint64_t(h * head_dim + d) * 4ul;
+    uint64_t row_bytes = uint64_t(stride) * 4ul;
+
+    float m = -FLT_MAX_VAL;
+    float z = 0.0;
+    float o = 0.0;
+    uint n_sg = gl_NumSubgroups;
+
+    for (uint ti = seq_start; ti < seq_end; ti++) {
+        uint64_t toff = uint64_t(ti) * row_bytes;
+        float kv = F32Buf(k_base + toff).v[0];
+        float vv = F32Buf(v_base + toff).v[0];
+        float s = subgroupAdd(qv * kv);
+        if (n_sg > 1u) {
+            if (subgroupElect()) dot_part[gl_SubgroupID] = s;
+            barrier();
+            float tot = 0.0;
+            for (uint sg = 0u; sg < n_sg; sg++) tot += dot_part[sg];
+            s = tot;
+            barrier();
+        }
+        if (s > m) {
+            float f = z > 0.0 ? exp(m - s) : 0.0;
+            z *= f;
+            o *= f;
+            m = s;
+        }
+        float w = exp(s - m);
+        z += w;
+        o = fma(w, vv, o);
+    }
+
+    F32Buf(pc.ptr[3] + q_off).v[0] = z > 0.0 ? (o / z) : 0.0;
+}
+#endif
+
+#if defined(OP_GATHER_ROWS)
+// Gathers row_indices[0..n_seqs] from src [total_rows, cols] into contiguous dst [n_seqs, cols].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint seq = gl_GlobalInvocationID.y;
+    uint cols = pc.u[0];
+    uint n_seqs = pc.u[1];
+    if (col >= cols || seq >= n_seqs) return;
+    uint src_row = U32Buf(pc.ptr[2] + uint64_t(seq) * 4ul).v[0];
+    uint64_t s_off = (uint64_t(src_row) * uint64_t(cols) + uint64_t(col)) * 4ul;
+    uint64_t d_off = (uint64_t(seq) * uint64_t(cols) + uint64_t(col)) * 4ul;
+    F32Buf(pc.ptr[1] + d_off).v[0] = F32Buf(pc.ptr[0] + s_off).v[0];
+}
+#endif

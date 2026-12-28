@@ -1,0 +1,268 @@
+/// Multi-node pipeline-parallel GPU fabric protocol (binary TCP + FP16 wire activations).
+/// Connects a coordinator stage (`[0, L1)`) to 1..N worker stages (`[L1, L2) .. [Lk, layers)`)
+/// across AMD Vega 11 APUs (and optional BC250 RDNA2 workers) with sub-millisecond hop latency.
+namespace bcpp
+
+pub const FABRIC_MAGIC: u32 = 0x4C424631u32 // "LBF1"
+pub const FABRIC_HDR_BYTES: u64 = 24u64
+
+pub const OP_HELLO: u32 = 1u32
+pub const OP_PREFILL: u32 = 2u32
+pub const OP_DECODE: u32 = 3u32
+pub const OP_TRUNCATE: u32 = 4u32
+pub const OP_RESET: u32 = 5u32
+pub const OP_SLEEP: u32 = 6u32
+pub const OP_WAKE: u32 = 7u32
+pub const OP_PING: u32 = 8u32
+pub const OP_OK: u32 = 100u32
+pub const OP_ERR: u32 = 255u32
+
+@derive(Copy)
+pub struct FabricHdr {
+    pub op: u32
+    pub n_rows: u32
+    pub n_tokens: u32
+    pub pos0: u32
+    pub payload_len: u32
+    pub aux: u32
+}
+
+@derive(Copy)
+pub struct PeerInfo {
+    pub layer_start: u32
+    pub layer_end: u32
+    pub n_embd: u32
+    pub n_vocab: u32
+    pub kv_q8: bool
+    pub total_layers: u32
+}
+
+pub struct FabricPeer {
+    pub addr: str
+    pub fd: u64
+    pub info: PeerInfo
+}
+
+priv fn pack_hdr(h: FabricHdr) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(FABRIC_MAGIC)
+    b.push_u32_le((h.op & 0xFFFFu32) | ((h.n_rows & 0xFFFFu32) << 16u32))
+    b.push_u32_le(h.n_tokens)
+    b.push_u32_le(h.pos0)
+    b.push_u32_le(h.payload_len)
+    b.push_u32_le(h.aux)
+    b
+}
+
+priv fn unpack_hdr(b: [u8]) -> FabricHdr fails { GpuError } {
+    if b.len() < FABRIC_HDR_BYTES { fail GpuError { message: "short fabric header" } }
+    let magic = std.bytes.load_u32_le(b, 0)
+    if magic != FABRIC_MAGIC { fail GpuError { message: "bad fabric magic $magic" } }
+    let w1 = std.bytes.load_u32_le(b, 4)
+    FabricHdr {
+        op: w1 & 0xFFFFu32,
+        n_rows: (w1 >> 16u32) & 0xFFFFu32,
+        n_tokens: std.bytes.load_u32_le(b, 8),
+        pos0: std.bytes.load_u32_le(b, 12),
+        payload_len: std.bytes.load_u32_le(b, 16),
+        aux: std.bytes.load_u32_le(b, 20),
+    }
+}
+
+pub fn send_frame(fd: u64, h: FabricHdr, payload: [u8]) needs { GpuSys } fails { GpuError } {
+    let hdr = FabricHdr {
+        op: h.op,
+        n_rows: h.n_rows,
+        n_tokens: h.n_tokens,
+        pos0: h.pos0,
+        payload_len: payload.len().to_u32(),
+        aux: h.aux,
+    }
+    net_send_all(fd, pack_hdr(hdr))?
+    if payload.len() > 0 { net_send_all(fd, payload)? }
+}
+
+pub fn recv_frame(fd: u64) -> (FabricHdr, Vec<u8>) needs { GpuSys } fails { GpuError } {
+    let hb: Vec<u8> = Vec.filled(FABRIC_HDR_BYTES, 0u8)
+    net_recv_all(fd, mut hb)?
+    let h = unpack_hdr(hb)?
+    let body: Vec<u8> = Vec.filled(h.payload_len.to_u64(), 0u8)
+    if h.payload_len > 0 { net_recv_all(fd, mut body)? }
+    (h, body)
+}
+
+priv fn parse_host_port(addr: str) -> (str, u32) fails { GpuError } {
+    let idx = std.text.rfind(addr, ":") ?? std.u64.MAX
+    if idx == std.u64.MAX || idx == 0 || idx + 1 >= addr.len() {
+        fail GpuError { message: "peer address must be host:port, got $addr" }
+    }
+    let host = addr[0..idx].clone()
+    let pstr = addr[idx + 1..addr.len()].clone()
+    let port = std.num.parse_u32(pstr) catch { _ => fail GpuError { message: "invalid peer port in $addr" } }
+    if port == 0 || port > 65535 { fail GpuError { message: "peer port out of range in $addr" } }
+    (host, port)
+}
+
+priv fn check_ok(h: FabricHdr, body: [u8], addr: str) fails { GpuError } {
+    if h.op == OP_OK { return }
+    let msg = std.text.from_utf8_slice(body) catch { _ => "remote worker error" }
+    fail GpuError { message: "fabric peer $addr error: $msg" }
+}
+
+/// Connects to a worker stage with bounded startup retry so pods can boot in any order.
+pub fn FabricPeer.connect(addr: str, retries: u32) -> FabricPeer needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let (host, port) = parse_host_port(addr.clone())?
+    let attempt: u32 = 0
+    let fd: u64 = 0
+    while true {
+        try {
+            fd = net_connect(host.clone(), port, 3000u32)?
+            break
+        } catch {
+            e => {
+                attempt += 1
+                if attempt > retries { fail e }
+                if attempt == 1 || attempt % 10 == 0 {
+                    std.sys.Stdio.eprintln("fabric: waiting for peer $addr (attempt $attempt/$retries)...")
+                }
+                sleep_ms(500u32)
+            }
+        }
+    }
+    send_frame(fd, FabricHdr { op: OP_HELLO, n_rows: 0, n_tokens: 0, pos0: 0, payload_len: 0, aux: 0 }, [])?
+    let (rh, rb) = recv_frame(fd)?
+    check_ok(rh, rb, addr.clone())?
+    if rb.len() < 24 {
+        net_close(fd)
+        fail GpuError { message: "fabric peer $addr returned short HELLO payload" }
+    }
+    let info = PeerInfo {
+        layer_start: std.bytes.load_u32_le(rb, 0),
+        layer_end: std.bytes.load_u32_le(rb, 4),
+        n_embd: std.bytes.load_u32_le(rb, 8),
+        n_vocab: std.bytes.load_u32_le(rb, 12),
+        kv_q8: std.bytes.load_u32_le(rb, 16) != 0,
+        total_layers: std.bytes.load_u32_le(rb, 20),
+    }
+    FabricPeer { addr: addr.clone(), fd: fd, info: info }
+}
+
+pub fn FabricPeer.prefill(p: FabricPeer, pos0: u32, n_tokens: u32, hidden_f16: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    send_frame(p.fd, FabricHdr { op: OP_PREFILL, n_rows: 0, n_tokens: n_tokens, pos0: pos0, payload_len: 0, aux: 0 }, hidden_f16)?
+    let (rh, rb) = recv_frame(p.fd)?
+    check_ok(rh, rb, p.addr.clone())?
+    rb
+}
+
+pub fn FabricPeer.decode(p: FabricPeer, positions: [u32], tail_lens: [u32], n_rows: u32, want_logits_mask: u32, hidden_f16: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let payload: Vec<u8> = []
+    for i in 0u32..n_rows { payload.push_u32_le(positions[i.to_u64()]) }
+    for i in 0u32..n_rows { payload.push_u32_le(tail_lens[i.to_u64()]) }
+    for b in hidden_f16 { payload.push(b) }
+    send_frame(p.fd, FabricHdr { op: OP_DECODE, n_rows: n_rows, n_tokens: 0, pos0: 0, payload_len: 0, aux: want_logits_mask }, payload)?
+    let (rh, rb) = recv_frame(p.fd)?
+    check_ok(rh, rb, p.addr.clone())?
+    rb
+}
+
+pub fn FabricPeer.rpc_simple(p: FabricPeer, op: u32, aux: u32) needs { GpuSys } fails { GpuError } {
+    send_frame(p.fd, FabricHdr { op: op, n_rows: 0, n_tokens: 0, pos0: 0, payload_len: 0, aux: aux }, [])?
+    let (rh, rb) = recv_frame(p.fd)?
+    check_ok(rh, rb, p.addr.clone())?
+}
+
+/// Runs the persistent worker server loop for a sharded Graph (`[layer_start, layer_end)`).
+/// Accepts coordinator connections sequentially, handles graceful disconnects, and keeps
+/// pipelines + KV cache ready across reconnects.
+pub fn run_worker(mut gr: Graph, host: str, port: u32, health_port: u32) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    if health_port > 0 { start_health_listener(health_port)? }
+    let lfd = net_listen(host.clone(), port)?
+    defer net_close(lfd)
+    let c = gr.config
+    let tag = if gr.has_head { " (final+lm_head)" } else { " (intermediate)" }
+    std.sys.Stdio.eprintln("llama-blood-worker: layers [${gr.layer_start}..${gr.layer_end})/${c.layers}$tag, n_embd=${c.n_embd}, kv_q8=${gr.kv_q8}")
+    std.sys.Stdio.eprintln("listening on tcp://$host:$port (health=:$health_port)")
+    while true {
+        let cfd = net_accept(lfd)?
+        try {
+            serve_worker_conn(mut gr, cfd)?
+        } catch {
+            GpuError { message } => {
+                if !message.contains("closed connection") {
+                    std.sys.Stdio.eprintln("fabric worker session ended: $message")
+                }
+            }
+        }
+        net_close(cfd)
+    }
+}
+
+priv fn serve_worker_conn(mut gr: Graph, cfd: u64) needs { GpuSys } fails { GpuError } {
+    let ok_hdr = FabricHdr { op: OP_OK, n_rows: 0, n_tokens: 0, pos0: 0, payload_len: 0, aux: 0 }
+    while true {
+        let (h, body) = recv_frame(cfd)?
+        try {
+            match h.op {
+                OP_HELLO => {
+                    let c = gr.config
+                    let info: Vec<u8> = []
+                    info.push_u32_le(gr.layer_start)
+                    info.push_u32_le(gr.layer_end)
+                    info.push_u32_le(c.n_embd)
+                    info.push_u32_le(c.n_vocab)
+                    info.push_u32_le(if gr.kv_q8 { 1u32 } else { 0u32 })
+                    info.push_u32_le(c.layers)
+                    send_frame(cfd, ok_hdr, info)?
+                }
+                OP_PREFILL => {
+                    gr.wake()?
+                    let out = gr.prefill_stage(body, h.pos0, h.n_tokens)?
+                    send_frame(cfd, ok_hdr, out)?
+                }
+                OP_DECODE => {
+                    gr.wake()?
+                    let nr = h.n_rows.to_u64()
+                    let meta_bytes = nr * 8
+                    if body.len() < meta_bytes { fail GpuError { message: "short OP_DECODE payload" } }
+                    let positions: Vec<u32> = []
+                    let tail_lens: Vec<u32> = []
+                    for i in 0u64..nr { positions.push(std.bytes.load_u32_le(body, i * 4)) }
+                    for i in 0u64..nr { tail_lens.push(std.bytes.load_u32_le(body, nr * 4 + i * 4)) }
+                    let hidden = body[meta_bytes..body.len()]
+                    let out = gr.decode_stage(hidden, positions, tail_lens, h.n_rows, h.aux)?
+                    send_frame(cfd, ok_hdr, out)?
+                }
+                OP_TRUNCATE => {
+                    if !gr.sleeping {
+                        gr.truncate_local(h.aux)?
+                    } else {
+                        gr.prefix_len = 0
+                    }
+                    send_frame(cfd, ok_hdr, [])?
+                }
+                OP_RESET => {
+                    gr.reset_local()
+                    send_frame(cfd, ok_hdr, [])?
+                }
+                OP_SLEEP => {
+                    gr.sleep_local()
+                    send_frame(cfd, ok_hdr, [])?
+                }
+                OP_WAKE => {
+                    gr.wake()?
+                    send_frame(cfd, ok_hdr, [])?
+                }
+                OP_PING => {
+                    send_frame(cfd, ok_hdr, [])?
+                }
+                _ => {
+                    fail GpuError { message: "unknown fabric op ${h.op}" }
+                }
+            }
+        } catch {
+            GpuError { message } => {
+                send_frame(cfd, FabricHdr { op: OP_ERR, n_rows: 0, n_tokens: 0, pos0: 0, payload_len: 0, aux: 0 }, std.bytes.of_str(message))?
+            }
+        }
+    }
+}

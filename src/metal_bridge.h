@@ -7,6 +7,21 @@ uint64_t bc_last_error(uint8_t *buf, size_t len);
 int32_t  bc_device_open(uint64_t *out_dev, uint64_t *out_queue);
 uint64_t bc_device_info(uint64_t dev, uint32_t what); // 0 max buffer, 1 recommended working set, 2 allocated, 3 Apple9, 5 page size
 int32_t  bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t *out_buf, uint64_t *out_file_len);
+int32_t  bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
+                             const uint64_t *src_offs, size_t src_n,
+                             const uint64_t *dst_offs, size_t dst_n,
+                             const uint64_t *lens, size_t len_n,
+                             uint64_t total_bytes, uint64_t *out_buf);
+int32_t  bc_net_listen(const uint8_t *host, size_t host_len, uint32_t port, uint64_t *out_fd);
+int32_t  bc_net_accept(uint64_t listen_fd, uint64_t *out_fd);
+int32_t  bc_net_connect(const uint8_t *host, size_t host_len, uint32_t port, uint32_t timeout_ms, uint64_t *out_fd);
+int32_t  bc_net_send_all(uint64_t fd, const uint8_t *buf, size_t len);
+int32_t  bc_net_recv_all(uint64_t fd, uint8_t *buf, size_t len);
+void     bc_net_close(uint64_t fd);
+void     bc_sleep_ms(uint32_t ms);
+int32_t  bc_f32_to_f16(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);
+int32_t  bc_f16_to_f32(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);
+int32_t  bc_health_start(uint32_t port);
 int32_t  bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf);
 int32_t  bc_buffer_write(uint64_t buf, uint64_t off, const uint8_t *src, size_t len);
 int32_t  bc_buffer_read(uint64_t buf, uint64_t off, uint8_t *dst, size_t len);

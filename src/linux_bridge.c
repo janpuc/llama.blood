@@ -6,3 +6,4 @@
 #else
 #include "cuda_bridge.c"
 #endif
+#include "fabric_bridge.c"

@@ -652,6 +652,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 5: return (uint64_t)getpagesize();
         case 6: return 4;  // Vulkan r1 matmul_dec OUT_TILE
         case 7: return 32; // Vulkan matmul_pre PRE_R / PRE_O
+        case 8: return 64; // Vulkan matmul_pre PRE_THREADS (1 wave64)
         default: return 0;
     }
 }
@@ -962,6 +963,113 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
     return 0;
 }
 
+int32_t bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
+                            const uint64_t *src_offs, size_t src_n,
+                            const uint64_t *dst_offs, size_t dst_n,
+                            const uint64_t *lens, size_t len_n,
+                            uint64_t total_bytes, uint64_t *out_buf) {
+    bc_dev *d = bc_get(dev, BC_DEV);
+    if (!d) return bc_fail("not a device");
+    if (src_n != dst_n || src_n != len_n || total_bytes == 0) {
+        return bc_fail("invalid slice specification");
+    }
+    char p[4096];
+    if (path_len >= sizeof p) return bc_fail("path too long");
+    memcpy(p, path, path_len);
+    p[path_len] = 0;
+
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return bc_fail(strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return bc_fail("cannot stat model file");
+    }
+    uint64_t flen = (uint64_t)st.st_size;
+    for (size_t i = 0; i < src_n; i++) {
+        if (src_offs[i] > flen || lens[i] > flen - src_offs[i]) {
+            close(fd);
+            return bc_fail("shard slice source range out of bounds");
+        }
+        if (dst_offs[i] > total_bytes || lens[i] > total_bytes - dst_offs[i]) {
+            close(fd);
+            return bc_fail("shard slice destination range out of bounds");
+        }
+    }
+
+    size_t align = (size_t)getpagesize();
+    size_t map_len = ((size_t)st.st_size + align - 1) & ~(align - 1);
+    void *m = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
+    int map_errno = errno;
+    close(fd);
+    if (m == MAP_FAILED) return bc_fail(strerror(map_errno));
+
+    size_t buf_len = (size_t)((total_bytes + 63ull) & ~63ull);
+    bc_buf *b = NULL;
+    if (bc_alloc_buf(d, buf_len,
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                     0,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &b) != 0) {
+        if (bc_alloc_buf(d, buf_len,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &b) != 0) {
+            munmap(m, map_len);
+            return -1;
+        }
+    }
+    b->is_readonly = true;
+
+    int32_t rc = 0;
+    if (b->mapped) {
+        for (size_t i = 0; i < src_n; i++) {
+            if (lens[i] > 0) memcpy(b->mapped + dst_offs[i], (const uint8_t *)m + src_offs[i], (size_t)lens[i]);
+        }
+    } else {
+        const size_t chunk_cap = 16u * 1024u * 1024u;
+        bc_buf *stg = NULL;
+        if (bc_alloc_buf(d, chunk_cap,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         0, 0, &stg) != 0) {
+            munmap(m, map_len);
+            bc_release(bc_handle(b));
+            return -1;
+        }
+        for (size_t i = 0; i < src_n && rc == 0; i++) {
+            uint64_t done = 0;
+            while (done < lens[i]) {
+                size_t n = (size_t)(lens[i] - done);
+                if (n > chunk_cap) n = chunk_cap;
+                memcpy(stg->mapped, (const uint8_t *)m + src_offs[i] + done, n);
+                VkCommandBuffer cmd = VK_NULL_HANDLE;
+                rc = bc_alloc_oneshot_cmd(d, &cmd);
+                if (rc != 0) break;
+                VkBufferCopy region = {
+                    .srcOffset = 0,
+                    .dstOffset = dst_offs[i] + done,
+                    .size = n,
+                };
+                d->CmdCopyBuffer(cmd, stg->buf, b->buf, 1, &region);
+                rc = bc_submit_oneshot(d, cmd);
+                bc_free_cmd(d, cmd);
+                if (rc != 0) break;
+                done += n;
+            }
+        }
+        bc_release(bc_handle(stg));
+    }
+    munmap(m, map_len);
+    if (rc != 0) {
+        bc_release(bc_handle(b));
+        return -1;
+    }
+    fprintf(stderr, "llama-blood-vk: loaded shard %.1f MiB (%zu tensors, %s, mt=%u flags=0x%x)\n",
+            (double)total_bytes / 1048576.0, src_n, b->mapped ? "host-copy" : "device-local-dma",
+            b->mem_type, d->mem_props.memoryTypes[b->mem_type].propertyFlags);
+    *out_buf = bc_handle(b);
+    return 0;
+}
+
 int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
     bc_dev *d = bc_get(dev, BC_DEV);
     if (!d) return bc_fail("not a device");
@@ -1079,7 +1187,7 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
                               uint32_t *req_tx, uint32_t *req_ty, uint32_t *req_tz) {
     *req_ty = 1; *req_tz = 1;
     *secondary_u = 255;
-    if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
+    if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 64; return 1; }
     if (strncmp(s, "mul_mm_dec_", 11) == 0) {
         *words_mask = 1u << 3; *primary_u = 3;
         size_t len = strlen(s);
@@ -1102,10 +1210,13 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
     if (strncmp(s, "attn_tail_", 10) == 0) { *words_mask = 1u << 5; *primary_u = 5; *req_tx = 128; return 1; }
     if (strncmp(s, "attn_prefill_", 13) == 0) { *words_mask = (1u << 4) | (1u << 5); *primary_u = 4; *secondary_u = 5; *req_tx = consts[3]; return consts[3] > 0; }
     if (strcmp(s, "bert_embed_add") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "bert_embed_add_batch") == 0) { *words_mask = 1u << 4; *primary_u = 4; *req_tx = 256; return 1; }
     if (strcmp(s, "layer_norm") == 0) { *words_mask = 1u << 4; *primary_u = 4; *req_tx = 256; return 1; }
     if (strcmp(s, "add_layer_norm") == 0) { *words_mask = 1u << 6; *primary_u = 6; *req_tx = 256; return 1; }
     if (strcmp(s, "add_bias") == 0 || strcmp(s, "add_bias_gelu") == 0) { *words_mask = 1u << 2; *primary_u = 2; *req_tx = 256; return 1; }
     if (strcmp(s, "attn_bidir") == 0) { *words_mask = 1u << 4; *primary_u = 4; *req_tx = 64; return 1; }
+    if (strcmp(s, "attn_bidir_batch") == 0) { *words_mask = 1u << 5; *primary_u = 5; *req_tx = 64; return 1; }
+    if (strcmp(s, "gather_rows") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
     return 0;
 }
 

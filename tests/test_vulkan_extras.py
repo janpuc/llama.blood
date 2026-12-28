@@ -1,13 +1,18 @@
-"""Vulkan extras verification suite: BERT encoder kernels, UnigramTokenizer, and Q8 KV cache.
+"""Vulkan extras verification suite: BERT encoder kernels, batched BERT, UnigramTokenizer,
+Q8 KV cache, and 3-stage multi-node pipeline-parallel GPU fabric end-to-end parity.
 
 Run on Mesa Lavapipe (CI) or real Vulkan GPU:
   .venv/bin/python tests/test_vulkan_extras.py
 """
+import json
 import math
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 
 import numpy as np
 from gguf import GGUFWriter
@@ -284,11 +289,263 @@ def test_unigram_tokenizer():
         print(f"  unigram_tokenizer      single={got_single} pair={got_pair} trunc={got_pair_trunc} PASS")
 
 
+def test_bert_batch_kernels():
+    H, D, E = 16, 64, 1024
+    lens = [5, 13, 2, 19]
+    total = sum(lens)
+    n_seqs = len(lens)
+    max_pos = max(lens)
+
+    x = (rng.standard_normal((total, E)) * 0.5).astype("<f4")
+    pos_embd = (rng.standard_normal((max_pos, E)) * 0.1).astype("<f4")
+    tok_types = (rng.standard_normal((E,)) * 0.05).astype("<f4")
+    q = (rng.standard_normal((total, E)) * 0.4).astype("<f4")
+    k = (rng.standard_normal((total, E)) * 0.4).astype("<f4")
+    v = (rng.standard_normal((total, E)) * 0.4).astype("<f4")
+
+    pos_ids = []
+    seq_bounds = []
+    cls_rows = []
+    off = 0
+    for sl in lens:
+        cls_rows.append(off)
+        for p in range(sl):
+            pos_ids.append(p)
+            seq_bounds.extend([off, off + sl])
+        off += sl
+
+    with tempfile.TemporaryDirectory() as d:
+        np.array([total, E, H, D, n_seqs], "<u4").tofile(os.path.join(d, "params.bin"))
+        x.tofile(os.path.join(d, "x.bin"))
+        pos_embd.tofile(os.path.join(d, "pos_embd.bin"))
+        tok_types.tofile(os.path.join(d, "tok_types.bin"))
+        np.array(pos_ids, "<u4").tofile(os.path.join(d, "pos_ids.bin"))
+        q.tofile(os.path.join(d, "q.bin"))
+        k.tofile(os.path.join(d, "k.bin"))
+        v.tofile(os.path.join(d, "v.bin"))
+        np.array(seq_bounds, "<u4").tofile(os.path.join(d, "seq_bounds.bin"))
+        np.array(cls_rows, "<u4").tofile(os.path.join(d, "cls_rows.bin"))
+
+        run_gate1("bert_batch_kernels", d)
+
+        got_embed = np.fromfile(os.path.join(d, "out_embed.bin"), "<f4").reshape(total, E)
+        got_attn = np.fromfile(os.path.join(d, "out_attn.bin"), "<f4").reshape(total, E)
+        got_gather = np.fromfile(os.path.join(d, "out_gather.bin"), "<f4").reshape(n_seqs, E)
+
+    ref_embed = x.astype(np.float64) + pos_embd[pos_ids].astype(np.float64) + tok_types.astype(np.float64)
+    q3 = q.astype(np.float64).reshape(total, H, D)
+    k3 = k.astype(np.float64).reshape(total, H, D)
+    v3 = v.astype(np.float64).reshape(total, H, D)
+    ref_attn = np.zeros((total, H, D), dtype=np.float64)
+    off = 0
+    for sl in lens:
+        for h in range(H):
+            sc = (q3[off:off + sl, h, :] @ k3[off:off + sl, h, :].T) / math.sqrt(D)
+            ref_attn[off:off + sl, h, :] = softmax_f64(sc) @ v3[off:off + sl, h, :]
+        off += sl
+    ref_attn = ref_attn.reshape(total, E)
+    ref_gather = ref_attn[cls_rows]
+
+    err_e = float(np.max(np.abs(got_embed - ref_embed)))
+    err_a = float(np.max(np.abs(got_attn - ref_attn)))
+    err_g = float(np.max(np.abs(got_gather - ref_gather)))
+    print(f"  bert_batch_4seqs       embed={err_e:.2e} attn={err_a:.2e} gather={err_g:.2e} PASS")
+    assert err_e < 1e-4, f"bert_batch embed={err_e}"
+    assert err_a < 1e-4, f"bert_batch attn={err_a}"
+    assert err_g < 1e-4, f"bert_batch gather={err_g}"
+
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _wait_health(port, timeout=30.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError(f"server on port {port} did not become healthy in {timeout}s")
+
+
+def _chat(port, messages, max_tokens=12, temperature=0.0):
+    payload = {
+        "model": "tiny-qwen3",
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=60.0) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    return data["choices"][0]["message"]["content"]
+
+
+def _write_tiny_qwen3_gguf(path):
+    r = np.random.default_rng(12345)
+    n_layers, n_embd, n_ff, heads, kv_heads, head_dim = 6, 256, 512, 4, 2, 64
+    q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
+
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    b2u = {b: chr(c) for b, c in zip(bs, cs)}
+    tokens = [b2u[b] for b in range(256)] + ["ab", "<|im_start|>", "<|im_end|>", "<|endoftext|>"]
+    types = [1] * 257 + [3, 3, 3]
+    n_vocab = len(tokens)
+
+    w = GGUFWriter(path, "qwen3")
+    w.add_uint32("qwen3.block_count", n_layers)
+    w.add_uint32("qwen3.embedding_length", n_embd)
+    w.add_uint32("qwen3.feed_forward_length", n_ff)
+    w.add_uint32("qwen3.attention.head_count", heads)
+    w.add_uint32("qwen3.attention.head_count_kv", kv_heads)
+    w.add_uint32("qwen3.attention.key_length", head_dim)
+    w.add_uint32("qwen3.context_length", 256)
+    w.add_float32("qwen3.rope.freq_base", 1000000.0)
+    w.add_float32("qwen3.attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_string("tokenizer.ggml.model", "gpt2")
+    w.add_string("tokenizer.ggml.pre", "qwen2")
+    w.add_token_list(tokens)
+    w.add_token_types(types)
+    w.add_array("tokenizer.ggml.merges", ["a b"])
+    w.add_bool("tokenizer.ggml.add_bos_token", False)
+    w.add_uint32("tokenizer.ggml.eos_token_id", 258)
+    w.add_string("tokenizer.chat_template", "<|im_start|>")
+
+    def f16(shape, scale=0.06):
+        return (r.standard_normal(shape) * scale).astype(np.float16)
+
+    def f32_ones(n_len):
+        return (1.0 + r.standard_normal((n_len,)) * 0.05).astype(np.float32)
+
+    w.add_tensor("token_embd.weight", f16((n_vocab, n_embd), 0.15))
+    w.add_tensor("output_norm.weight", f32_ones(n_embd))
+    # Give output projection clear per-vocab margins so greedy argmax is well-separated.
+    w.add_tensor("output.weight", f16((n_vocab, n_embd), 0.25))
+    for l in range(n_layers):
+        p = f"blk.{l}."
+        w.add_tensor(p + "attn_norm.weight", f32_ones(n_embd))
+        w.add_tensor(p + "attn_q_norm.weight", f32_ones(head_dim))
+        w.add_tensor(p + "attn_k_norm.weight", f32_ones(head_dim))
+        w.add_tensor(p + "attn_q.weight", f16((q_dim, n_embd)))
+        w.add_tensor(p + "attn_k.weight", f16((kv_dim, n_embd)))
+        w.add_tensor(p + "attn_v.weight", f16((kv_dim, n_embd)))
+        w.add_tensor(p + "attn_output.weight", f16((n_embd, q_dim)))
+        w.add_tensor(p + "ffn_norm.weight", f32_ones(n_embd))
+        w.add_tensor(p + "ffn_gate.weight", f16((n_ff, n_embd)))
+        w.add_tensor(p + "ffn_up.weight", f16((n_ff, n_embd)))
+        w.add_tensor(p + "ffn_down.weight", f16((n_embd, n_ff)))
+
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def test_fabric_pipeline_e2e():
+    srv_bin = "./llama-blood-server"
+    if not os.path.exists(srv_bin):
+        print("  fabric_pipeline_3stage SKIP (no ./llama-blood-server)")
+        return
+
+    msg1 = [{"role": "user", "content": "hello world from blood fabric"}]
+    msg2 = [
+        {"role": "user", "content": "hello world from blood fabric"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "next turn"},
+    ]
+
+    with tempfile.TemporaryDirectory() as d:
+        gguf_path = os.path.join(d, "tiny-qwen3.gguf")
+        _write_tiny_qwen3_gguf(gguf_path)
+
+        # 1. Single-node baseline
+        p_single = _free_port()
+        proc_s = subprocess.Popen(
+            [srv_bin, gguf_path, "--port", str(p_single), "--ctx", "256", "--tail", "64", "--agents", "4", "--kv-q8"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_health(p_single)
+            ref1 = _chat(p_single, msg1, max_tokens=10, temperature=0.0)
+            ref2 = _chat(p_single, msg2, max_tokens=10, temperature=0.0)
+        finally:
+            proc_s.terminate()
+            proc_s.wait(timeout=10)
+
+        # 2. 3-stage pipeline: coordinator [0..2) -> worker1 [2..4) -> worker2 [4..6)
+        p_coord, p_w1, h_w1, p_w2, h_w2 = (_free_port() for _ in range(5))
+        procs = []
+        try:
+            procs.append(subprocess.Popen(
+                [srv_bin, gguf_path, "--worker", "--layer-start", "4", "--layer-end", "6",
+                 "--port", str(p_w2), "--health-port", str(h_w2), "--ctx", "256", "--tail", "64", "--agents", "4", "--kv-q8"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            procs.append(subprocess.Popen(
+                [srv_bin, gguf_path, "--worker", "--layer-start", "2", "--layer-end", "4",
+                 "--port", str(p_w1), "--health-port", str(h_w1), "--ctx", "256", "--tail", "64", "--agents", "4", "--kv-q8"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            _wait_health(h_w1)
+            _wait_health(h_w2)
+            procs.append(subprocess.Popen(
+                [srv_bin, gguf_path, "--layer-start", "0", "--layer-end", "2",
+                 "--peers", f"127.0.0.1:{p_w1},127.0.0.1:{p_w2}",
+                 "--port", str(p_coord), "--ctx", "256", "--tail", "64", "--agents", "4", "--kv-q8"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            _wait_health(p_coord)
+
+            got1 = _chat(p_coord, msg1, max_tokens=10, temperature=0.0)
+            got2 = _chat(p_coord, msg2, max_tokens=10, temperature=0.0)
+            got_sampled = _chat(p_coord, msg1, max_tokens=6, temperature=0.8)
+
+            assert got1 == ref1, f"fabric turn1 mismatch: got={got1!r} ref={ref1!r}"
+            assert got2 == ref2, f"fabric turn2 mismatch: got={got2!r} ref={ref2!r}"
+            assert len(got_sampled) > 0, "fabric sampled output empty"
+            print(f"  fabric_pipeline_3stage turn1=exact turn2=exact sampled_len={len(got_sampled)} PASS")
+        except Exception:
+            for idx, pr in enumerate(procs):
+                pr.terminate()
+                try:
+                    _, err = pr.communicate(timeout=5)
+                    sys.stderr.write(f"--- fabric proc {idx} stderr ---\n{err.decode('utf-8', 'replace')}\n")
+                except Exception:
+                    pass
+            raise
+        finally:
+            for pr in procs:
+                if pr.poll() is None:
+                    pr.terminate()
+                    try:
+                        pr.wait(timeout=5)
+                    except Exception:
+                        pr.kill()
+
+
 def main():
-    print("Vulkan extras suite (Q8 KV + BERT kernels + UnigramTokenizer):")
+    print("Vulkan extras suite (Q8 KV + BERT + batched BERT + UnigramTokenizer + 3-stage fabric):")
     test_kv_q8()
     test_bert_kernels()
+    test_bert_batch_kernels()
     test_unigram_tokenizer()
+    test_fabric_pipeline_e2e()
     print("PASS")
 
 

@@ -63,13 +63,16 @@ for rd in "2 128" "3 64" "3 128" "4 64" "4 128"; do
     compile_one "attn_prefill_r${r}_d${d}"    attn.comp -DOP_ATTN_PREFILL            "-DR_VAL=${r}" "-DD_VAL=${d}"
 done
 
-# BERT / XLM-RoBERTa encoder kernels (6)
-compile_one bert_embed_add bert.comp -DOP_BERT_EMBED_ADD
-compile_one layer_norm     bert.comp -DOP_LAYER_NORM
-compile_one add_layer_norm bert.comp -DOP_ADD_LAYER_NORM
-compile_one add_bias       bert.comp -DOP_ADD_BIAS
-compile_one add_bias_gelu  bert.comp -DOP_ADD_BIAS_GELU
-compile_one attn_bidir     bert.comp -DOP_ATTN_BIDIR
+# BERT / XLM-RoBERTa encoder kernels (9)
+compile_one bert_embed_add       bert.comp -DOP_BERT_EMBED_ADD
+compile_one bert_embed_add_batch bert.comp -DOP_BERT_EMBED_ADD_BATCH
+compile_one layer_norm           bert.comp -DOP_LAYER_NORM
+compile_one add_layer_norm       bert.comp -DOP_ADD_LAYER_NORM
+compile_one add_bias             bert.comp -DOP_ADD_BIAS
+compile_one add_bias_gelu        bert.comp -DOP_ADD_BIAS_GELU
+compile_one attn_bidir           bert.comp -DOP_ATTN_BIDIR
+compile_one attn_bidir_batch     bert.comp -DOP_ATTN_BIDIR_BATCH
+compile_one gather_rows          bert.comp -DOP_GATHER_ROWS
 
 # Emit C header with all SPIR-V binaries and lookup table
 if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then

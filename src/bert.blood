@@ -377,12 +377,18 @@ pub struct BertGraph {
     priv mm_r8: MatmulPipes
     priv mm_r16: MatmulPipes
     priv p_embed_add: Pipe
+    priv p_embed_add_batch: Pipe
     priv p_layer_norm: Pipe
     priv p_add_ln: Pipe
     priv p_add_bias: Pipe
     priv p_add_bias_gelu: Pipe
     priv p_attn_bidir: Pipe
+    priv p_attn_bidir_batch: Pipe
+    priv p_gather_rows: Pipe
     priv tokens: Buf
+    priv pos_ids: Buf
+    priv seq_bounds: Buf
+    priv cls_rows: Buf
     priv x: Buf
     priv xn: Buf
     priv q: Buf
@@ -443,12 +449,18 @@ pub fn BertGraph.open(g: Gpu, path: str, move m: BertModel, max_tokens: u32) -> 
         mm_r8: mm_r8,
         mm_r16: mm_r16,
         p_embed_add: g.pipeline("bert_embed_add", consts)?,
+        p_embed_add_batch: g.pipeline("bert_embed_add_batch", consts)?,
         p_layer_norm: g.pipeline("layer_norm", consts)?,
         p_add_ln: g.pipeline("add_layer_norm", consts)?,
         p_add_bias: g.pipeline("add_bias", consts)?,
         p_add_bias_gelu: g.pipeline("add_bias_gelu", consts)?,
         p_attn_bidir: g.pipeline("attn_bidir", consts)?,
+        p_attn_bidir_batch: g.pipeline("attn_bidir_batch", consts)?,
+        p_gather_rows: g.pipeline("gather_rows", consts)?,
         tokens: g.buffer(n * 4)?,
+        pos_ids: g.buffer(n * 4)?,
+        seq_bounds: g.buffer(n * 8)?,
+        cls_rows: g.buffer(n * 4)?,
         x: g.buffer(n * e * 4)?,
         xn: g.buffer(n * e * 4)?,
         q: g.buffer(n * e * 4)?,
@@ -467,6 +479,9 @@ pub fn BertGraph.sleep(mut gr: BertGraph) needs { GpuSys } {
     if gr.sleeping { return }
     gr.w.release()
     gr.tokens.release()
+    gr.pos_ids.release()
+    gr.seq_bounds.release()
+    gr.cls_rows.release()
     gr.x.release()
     gr.xn.release()
     gr.q.release()
@@ -486,6 +501,9 @@ pub fn BertGraph.wake(mut gr: BertGraph) needs { GpuSys } fails { GpuError } {
     let fl: u64 = 0
     gr.w = gr.g.map_file(gr.path.clone(), mut fl)?
     gr.tokens = gr.g.buffer(n * 4)?
+    gr.pos_ids = gr.g.buffer(n * 4)?
+    gr.seq_bounds = gr.g.buffer(n * 8)?
+    gr.cls_rows = gr.g.buffer(n * 4)?
     gr.x = gr.g.buffer(n * e * 4)?
     gr.xn = gr.g.buffer(n * e * 4)?
     gr.q = gr.g.buffer(n * e * 4)?
@@ -666,4 +684,215 @@ pub fn BertGraph.rerank(mut gr: BertGraph, ids: [u32]) -> f32 needs { GpuSys } f
         acc += th * gr.cls_out_w_cpu[i].to_f64()
     }
     acc.to_f32()
+}
+
+/// Runs one packed micro-batch of sequences (total tokens <= `gr.max_tokens`) in a single Vulkan
+/// command buffer, reading model weights once for the entire batch.
+/// When `run_cls` is true, gathers each sequence's CLS token into `gr.q[0..n_seqs]` and runs
+/// `cls.weight` into `gr.xn[0..n_seqs]`. Otherwise gathers CLS tokens into `gr.xn[0..n_seqs]`.
+priv fn BertGraph.forward_batch_chunk(gr: BertGraph, seqs: [Vec<u32>], run_cls: bool) needs { GpuSys } fails { GpuError } {
+    let n_seqs = seqs.len().to_u32()
+    if n_seqs == 0 { return }
+
+    let tb: Vec<u8> = []
+    let pb: Vec<u8> = []
+    let sb: Vec<u8> = []
+    let cb: Vec<u8> = []
+    let total: u32 = 0
+    for si in 0u64..seqs.len() {
+        let seq = seqs[si]
+        let slen = seq.len().to_u32()
+        if slen == 0 { fail GpuError { message: "BERT batch contains an empty sequence" } }
+        let start = total
+        let end = total + slen
+        if end > gr.max_tokens { fail GpuError { message: "BERT micro-batch exceeds max_tokens (${gr.max_tokens})" } }
+        cb.push_u32_le(start)
+        for p in 0u32..slen {
+            tb.push_u32_le(seq[p.to_u64()])
+            pb.push_u32_le(p)
+            sb.push_u32_le(start)
+            sb.push_u32_le(end)
+        }
+        total = end
+    }
+
+    gr.tokens.write(0, tb)?
+    gr.pos_ids.write(0, pb)?
+    gr.seq_bounds.write(0, sb)?
+    gr.cls_rows.write(0, cb)?
+
+    let c = gr.config
+    let w = gr.w
+    let wt = gr.weights
+    let scale = 1.0f32 / std.f64.sqrt(c.head_dim.to_f64()).to_f32()
+
+    let e = gr.g.begin()?
+    // 1. Token embedding + per-sequence position embedding + token_type[0] + LayerNorm -> gr.x
+    gr.ops.enc_embed(e, w, wt.token_embd, at(gr.tokens, 0), at(gr.xn, 0), total)?
+    e.barrier()?
+    e.pipe(gr.p_embed_add_batch)?
+    e.buf(0, gr.xn, 0)?
+    e.buf(1, w, wt.position_embd.off)?
+    e.buf(2, w, wt.token_types.off)?
+    e.buf(3, gr.pos_ids, 0)?
+    e.params(4, [c.n_embd, total])?
+    e.dispatch([(c.n_embd + 255u32) / 256u32, total, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+    e.pipe(gr.p_layer_norm)?
+    e.buf(0, gr.xn, 0)?
+    e.buf(1, w, wt.token_embd_norm.off)?
+    e.buf(2, w, wt.token_embd_norm_bias.off)?
+    e.buf(3, gr.x, 0)?
+    e.params(4, [total, c.n_embd, c.norm_eps.to_bits()])?
+    e.dispatch([total, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 2. 24 Transformer encoder blocks across all packed tokens in one pass.
+    for l in wt.layers {
+        gr.mat(e, l.attn_q, gr.x, gr.q, total)?
+        gr.mat(e, l.attn_k, gr.x, gr.k, total)?
+        gr.mat(e, l.attn_v, gr.x, gr.v, total)?
+        e.barrier()?
+        enc_add_bias(gr.p_add_bias, e, gr.q, w, l.attn_q_bias.off, c.n_embd, total)?
+        enc_add_bias(gr.p_add_bias, e, gr.k, w, l.attn_k_bias.off, c.n_embd, total)?
+        enc_add_bias(gr.p_add_bias, e, gr.v, w, l.attn_v_bias.off, c.n_embd, total)?
+        e.barrier()?
+
+        e.pipe(gr.p_attn_bidir_batch)?
+        e.buf(0, gr.q, 0)?
+        e.buf(1, gr.k, 0)?
+        e.buf(2, gr.v, 0)?
+        e.buf(3, gr.att, 0)?
+        e.buf(4, gr.seq_bounds, 0)?
+        e.params(5, [total, c.heads, c.head_dim, scale.to_bits()])?
+        e.dispatch([c.heads, total, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+
+        gr.mat(e, l.attn_output, gr.att, gr.xn, total)?
+        e.barrier()?
+
+        e.pipe(gr.p_add_ln)?
+        e.buf(0, gr.x, 0)?
+        e.buf(1, gr.xn, 0)?
+        e.buf(2, w, l.attn_output_norm.off)?
+        e.buf(3, w, l.attn_output_norm_bias.off)?
+        e.buf(4, gr.q, 0)?
+        e.buf(5, w, l.attn_output_bias.off)?
+        e.params(6, [total, c.n_embd, c.norm_eps.to_bits()])?
+        e.dispatch([total, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        gr.mat(e, l.ffn_up, gr.q, gr.ff, total)?
+        e.barrier()?
+        enc_add_bias(gr.p_add_bias_gelu, e, gr.ff, w, l.ffn_up_bias.off, c.n_ff, total)?
+        e.barrier()?
+        gr.mat(e, l.ffn_down, gr.ff, gr.xn, total)?
+        e.barrier()?
+
+        e.pipe(gr.p_add_ln)?
+        e.buf(0, gr.q, 0)?
+        e.buf(1, gr.xn, 0)?
+        e.buf(2, w, l.layer_output_norm.off)?
+        e.buf(3, w, l.layer_output_norm_bias.off)?
+        e.buf(4, gr.x, 0)?
+        e.buf(5, w, l.ffn_down_bias.off)?
+        e.params(6, [total, c.n_embd, c.norm_eps.to_bits()])?
+        e.dispatch([total, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    }
+
+    // 3. Gather CLS rows for all sequences in the micro-batch.
+    e.pipe(gr.p_gather_rows)?
+    e.buf(0, gr.x, 0)?
+    e.buf(1, if run_cls { gr.q } else { gr.xn }, 0)?
+    e.buf(2, gr.cls_rows, 0)?
+    e.params(3, [c.n_embd, n_seqs])?
+    e.dispatch([(c.n_embd + 255u32) / 256u32, n_seqs, 1u32], [256u32, 1u32, 1u32])?
+    if run_cls {
+        e.barrier()?
+        gr.mat(e, wt.cls_weight, gr.q, gr.xn, n_seqs)?
+    }
+
+    e.submit()?
+    let _ = e.wait()?
+}
+
+/// Computes L2-normalized CLS embeddings for a batch of token sequences in packed GPU micro-batches.
+pub fn BertGraph.embed_batch(mut gr: BertGraph, seqs: [Vec<u32>]) -> Vec<Vec<f32>> needs { GpuSys } fails { GpuError } {
+    if seqs.len() == 0 { return [] }
+    if seqs.len() == 1 { return [gr.embed(seqs[0])?] }
+    gr.wake()?
+    let dim = gr.config.n_embd.to_u64()
+    let out: Vec<Vec<f32>> = []
+    let i: u64 = 0
+    while i < seqs.len() {
+        let chunk: Vec<Vec<u32>> = []
+        let toks: u32 = 0
+        while i < seqs.len() {
+            let slen = seqs[i].len().to_u32()
+            if chunk.len() > 0 && toks + slen > gr.max_tokens { break }
+            toks += slen
+            chunk.push(seqs[i].clone())
+            i += 1
+        }
+        let n_seqs = chunk.len()
+        gr.forward_batch_chunk(chunk, false)?
+        let raw: Vec<u8> = Vec.filled(n_seqs * dim * 4, 0u8)
+        gr.xn.read(0, mut raw)?
+        let all = bytes_f32(raw)
+        for s in 0u64..n_seqs {
+            let base = s * dim
+            let norm2: f64 = 0.0
+            for j in 0u64..dim {
+                let v = all[base + j].to_f64()
+                norm2 += v * v
+            }
+            let inv: f64 = if norm2 > 1.0e-24 { 1.0 / std.f64.sqrt(norm2) } else { 1.0 }
+            let row: Vec<f32> = []
+            for j in 0u64..dim { row.push((all[base + j].to_f64() * inv).to_f32()) }
+            out.push(move row)
+        }
+    }
+    out
+}
+
+/// Computes cross-encoder relevance logits for a batch of `(query, doc)` sequences in packed GPU micro-batches.
+pub fn BertGraph.rerank_batch(mut gr: BertGraph, seqs: [Vec<u32>]) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    if !gr.config.has_cls_head {
+        fail GpuError { message: "this BERT model has no cls.weight reranker head" }
+    }
+    if seqs.len() == 0 { return [] }
+    if seqs.len() == 1 { return [gr.rerank(seqs[0])?] }
+    gr.wake()?
+    let dim = gr.config.n_embd.to_u64()
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < seqs.len() {
+        let chunk: Vec<Vec<u32>> = []
+        let toks: u32 = 0
+        while i < seqs.len() {
+            let slen = seqs[i].len().to_u32()
+            if chunk.len() > 0 && toks + slen > gr.max_tokens { break }
+            toks += slen
+            chunk.push(seqs[i].clone())
+            i += 1
+        }
+        let n_seqs = chunk.len()
+        gr.forward_batch_chunk(chunk, true)?
+        let raw: Vec<u8> = Vec.filled(n_seqs * dim * 4, 0u8)
+        gr.xn.read(0, mut raw)?
+        let all = bytes_f32(raw)
+        for s in 0u64..n_seqs {
+            let base = s * dim
+            let acc: f64 = gr.cls_out_b_cpu.to_f64()
+            for j in 0u64..dim {
+                let z = all[base + j].to_f64() + gr.cls_b_cpu[j].to_f64()
+                let e2 = std.f64.exp(2.0 * z)
+                let th = if z > 20.0 { 1.0 } else if z < -20.0 { -1.0 } else { (e2 - 1.0) / (e2 + 1.0) }
+                acc += th * gr.cls_out_w_cpu[j].to_f64()
+            }
+            out.push(acc.to_f32())
+        }
+    }
+    out
 }

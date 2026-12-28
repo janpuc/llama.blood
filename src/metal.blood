@@ -6,6 +6,17 @@ pub shareable extern service GpuSys {
     priv fn bc_device_open(mut out_dev: u64, mut out_queue: u64) -> i32 = "bc_device_open";
     priv fn bc_device_info(dev: u64, what: u32) -> u64 = "bc_device_info";
     priv fn bc_map_file(dev: u64, path: [u8], mut out_buf: u64, mut out_file_len: u64) -> i32 = "bc_map_file";
+    priv fn bc_load_file_slices(dev: u64, path: [u8], src_offs: [u64], dst_offs: [u64], lens: [u64], total_bytes: u64, mut out_buf: u64) -> i32 = "bc_load_file_slices";
+    priv fn bc_net_listen(host: [u8], port: u32, mut out_fd: u64) -> i32 = "bc_net_listen";
+    priv fn bc_net_accept(listen_fd: u64, mut out_fd: u64) -> i32 = "bc_net_accept";
+    priv fn bc_net_connect(host: [u8], port: u32, timeout_ms: u32, mut out_fd: u64) -> i32 = "bc_net_connect";
+    priv fn bc_net_send_all(fd: u64, buf: [u8]) -> i32 = "bc_net_send_all";
+    priv fn bc_net_recv_all(fd: u64, mut buf: [u8]) -> i32 = "bc_net_recv_all";
+    priv fn bc_net_close(fd: u64) = "bc_net_close";
+    priv fn bc_sleep_ms(ms: u32) = "bc_sleep_ms";
+    priv fn bc_f32_to_f16(src: [u8], mut dst: [u8]) -> i32 = "bc_f32_to_f16";
+    priv fn bc_f16_to_f32(src: [u8], mut dst: [u8]) -> i32 = "bc_f16_to_f32";
+    priv fn bc_health_start(port: u32) -> i32 = "bc_health_start";
     priv fn bc_buffer_new(dev: u64, len: u64, mut out_buf: u64) -> i32 = "bc_buffer_new";
     priv fn bc_buffer_write(buf: u64, off: u64, src: [u8]) -> i32 = "bc_buffer_write";
     priv fn bc_buffer_read(buf: u64, off: u64, mut dst: [u8]) -> i32 = "bc_buffer_read";
@@ -78,6 +89,58 @@ pub fn Gpu.map_file(g: Gpu, path: str, mut file_len: u64) -> Buf needs { GpuSys 
     let raw: u64 = 0
     check(GpuSys.bc_map_file(g.dev, path, mut raw, mut file_len))?
     Buf { raw: raw }
+}
+
+pub fn Gpu.load_file_slices(g: Gpu, path: str, src_offs: [u64], dst_offs: [u64], lens: [u64], total_bytes: u64) -> Buf needs { GpuSys } fails { GpuError } {
+    let raw: u64 = 0
+    check(GpuSys.bc_load_file_slices(g.dev, path, src_offs, dst_offs, lens, total_bytes, mut raw))?
+    Buf { raw: raw }
+}
+
+pub fn net_listen(host: str, port: u32) -> u64 needs { GpuSys } fails { GpuError } {
+    let fd: u64 = 0
+    check(GpuSys.bc_net_listen(host, port, mut fd))?
+    fd
+}
+
+pub fn net_accept(listen_fd: u64) -> u64 needs { GpuSys } fails { GpuError } {
+    let fd: u64 = 0
+    check(GpuSys.bc_net_accept(listen_fd, mut fd))?
+    fd
+}
+
+pub fn net_connect(host: str, port: u32, timeout_ms: u32) -> u64 needs { GpuSys } fails { GpuError } {
+    let fd: u64 = 0
+    check(GpuSys.bc_net_connect(host, port, timeout_ms, mut fd))?
+    fd
+}
+
+pub fn net_send_all(fd: u64, buf: [u8]) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_net_send_all(fd, buf))?
+}
+
+pub fn net_recv_all(fd: u64, mut buf: [u8]) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_net_recv_all(fd, mut buf))?
+}
+
+pub fn net_close(fd: u64) needs { GpuSys } { GpuSys.bc_net_close(fd) }
+
+pub fn sleep_ms(ms: u32) needs { GpuSys } { GpuSys.bc_sleep_ms(ms) }
+
+pub fn f32_to_f16_bytes(src: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let dst: Vec<u8> = Vec.filled(src.len() / 2, 0u8)
+    check(GpuSys.bc_f32_to_f16(src, mut dst))?
+    dst
+}
+
+pub fn f16_to_f32_bytes(src: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let dst: Vec<u8> = Vec.filled(src.len() * 2, 0u8)
+    check(GpuSys.bc_f16_to_f32(src, mut dst))?
+    dst
+}
+
+pub fn start_health_listener(port: u32) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_health_start(port))?
 }
 
 pub fn Gpu.buffer(g: Gpu, len: u64) -> Buf needs { GpuSys } fails { GpuError } {

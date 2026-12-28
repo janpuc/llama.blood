@@ -254,10 +254,68 @@ priv fn run_unigram_tok(dir: str) needs { std.sys.Fs } fails { bcpp.GpuError } {
     put("$dir/pair_out.bin", pb)?
 }
 
+/// Tests the 3 batched BERT kernels: bert_embed_add_batch, attn_bidir_batch, gather_rows.
+/// params.bin words: [total_tokens, n_embd, heads, head_dim, n_seqs]
+priv fn run_bert_batch_kernels(dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let w = words(read_bytes("$dir/params.bin")?)
+    if w.len() != 5 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 5" } }
+    let total = w[0]
+    let n_embd = w[1]
+    let heads = w[2]
+    let head_dim = w[3]
+    let n_seqs = w[4]
+    let g = bcpp.Gpu.open()?
+    let s = bcpp.Shape { rows: 1u32, heads: heads, kv_heads: heads, head_dim: head_dim, chunk: bcpp.PREFIX_CHUNK }
+    let c = s.consts()
+    let p_embed = g.pipeline("bert_embed_add_batch", c)?
+    let p_attn = g.pipeline("attn_bidir_batch", c)?
+    let p_gather = g.pipeline("gather_rows", c)?
+
+    let bytes = total.to_u64() * n_embd.to_u64() * 4
+    let g_bytes = n_seqs.to_u64() * n_embd.to_u64() * 4
+    let x = load(g, "$dir/x.bin")?
+    let pos_e = load(g, "$dir/pos_embd.bin")?
+    let tt = load(g, "$dir/tok_types.bin")?
+    let pos_ids = load(g, "$dir/pos_ids.bin")?
+    let q = load(g, "$dir/q.bin")?
+    let k = load(g, "$dir/k.bin")?
+    let v = load(g, "$dir/v.bin")?
+    let seq_bounds = load(g, "$dir/seq_bounds.bin")?
+    let cls_rows = load(g, "$dir/cls_rows.bin")?
+
+    let out_attn = bcpp.At { buf: g.buffer(bytes)?, off: 0 }
+    let out_gather = bcpp.At { buf: g.buffer(g_bytes)?, off: 0 }
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+
+    let e = g.begin()?
+    e.pipe(p_embed)?
+    e.buf(0, x.buf, 0)?; e.buf(1, pos_e.buf, 0)?; e.buf(2, tt.buf, 0)?; e.buf(3, pos_ids.buf, 0)?
+    e.params(4, [n_embd, total])?
+    e.dispatch([(n_embd + 255) / 256, total, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    e.pipe(p_attn)?
+    e.buf(0, q.buf, 0)?; e.buf(1, k.buf, 0)?; e.buf(2, v.buf, 0)?; e.buf(3, out_attn.buf, 0)?; e.buf(4, seq_bounds.buf, 0)?
+    e.params(5, [total, heads, head_dim, scale.to_bits()])?
+    e.dispatch([heads, total, 1u32], [64u32, 1u32, 1u32])?
+    e.barrier()?
+
+    e.pipe(p_gather)?
+    e.buf(0, out_attn.buf, 0)?; e.buf(1, out_gather.buf, 0)?; e.buf(2, cls_rows.buf, 0)?
+    e.params(3, [n_embd, n_seqs])?
+    e.dispatch([(n_embd + 255) / 256, n_seqs, 1u32], [256u32, 1u32, 1u32])?
+    finish(e)?
+
+    dump(x.buf, bytes, "$dir/out_embed.bin")?
+    dump(out_attn.buf, bytes, "$dir/out_attn.bin")?
+    dump(out_gather.buf, g_bytes, "$dir/out_gather.bin")?
+}
+
 pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     if name == "rope_q_split" || name == "kv_store_split" || name == "rms_norm_heads" { return run_qwen(name, dir)? }
     if name == "kv_q8_roundtrip" { return run_kv_q8(dir)? }
     if name == "bert_kernels" { return run_bert_kernels(dir)? }
+    if name == "bert_batch_kernels" { return run_bert_batch_kernels(dir)? }
     if name == "unigram_tok" { return run_unigram_tok(dir)? }
     let w = words(read_bytes("$dir/params.bin")?)
     if w.len() != 10 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 10" } }
@@ -314,6 +372,8 @@ pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails {
             // The bindings and the group size of MatmulPrePipes.enc.
             let tinfo = g.info(7u32).to_u32()
             let tile = if tinfo > 0 { tinfo } else { 64u32 }
+            let thinfo = g.info(8u32).to_u32()
+            let threads = if thinfo > 0 { thinfo } else { 256u32 }
             let p = g.pipeline("mul_mm_pre_q4_0", s.consts())?
             let e = g.begin()?
             e.pipe(p)?
@@ -321,7 +381,7 @@ pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails {
             e.buf(1, x.buf, x.off)?
             e.buf(2, out.buf, out.off)?
             e.params(3, [t.n_in, t.n_out, n, t.row_bytes])?
-            e.dispatch([(t.n_out + tile - 1) / tile, (n + tile - 1) / tile, 1u32], [256u32, 1u32, 1u32])?
+            e.dispatch([(t.n_out + tile - 1) / tile, (n + tile - 1) / tile, 1u32], [threads, 1u32, 1u32])?
             finish(e)?
         }
         "embed" => {

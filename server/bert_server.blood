@@ -50,11 +50,16 @@ priv fn handle_embed(mut en: BertEngine, body: [u8]) -> str needs { bcpp.GpuSys 
     let v = parse_body(body)?
     let inputs = extract_inputs(v)?
     let total_toks: u64 = 0
-    let out: str = "{\"model\":${quote(en.model_name)},\"object\":\"list\",\"data\":["
+    let seqs: Vec<Vec<u32>> = []
     for i in 0u64..inputs.len() {
         let ids = en.tok.encode_single(inputs[i].clone(), en.gr.max_tokens)
         total_toks += ids.len()
-        let vec = en.gr.embed(ids) catch { bcpp.GpuError { message } => fail Refused { status: 500, message: message } }
+        seqs.push(move ids)
+    }
+    let vecs = en.gr.embed_batch(seqs) catch { bcpp.GpuError { message } => fail Refused { status: 500, message: message } }
+    let out: str = "{\"model\":${quote(en.model_name)},\"object\":\"list\",\"data\":["
+    for i in 0u64..vecs.len() {
+        let vec = vecs[i]
         if i > 0 { out.push(",") }
         out.push("{\"object\":\"embedding\",\"index\":$i,\"embedding\":[")
         for j in 0u64..vec.len() {
@@ -80,14 +85,18 @@ priv fn handle_rerank(mut en: BertEngine, body: [u8]) -> str needs { bcpp.GpuSys
     let n = docs_v.len()
     let top_n = opt_count(v, "top_n")?
     let total_toks: u64 = 0
-    let items: Vec<RankedItem> = []
+    let seqs: Vec<Vec<u32>> = []
     for i in 0u64..n {
         let el = docs_v.at(i) catch { _ => fail bad("bad document element") }
         let .Some(doc) = el.as_str() else { fail bad("documents[$i] must be a string") }
         let ids = en.tok.encode_pair(query.clone(), doc, en.gr.max_tokens)
         total_toks += ids.len()
-        let sc = en.gr.rerank(ids) catch { bcpp.GpuError { message } => fail Refused { status: 500, message: message } }
-        items.push(RankedItem { idx: i, score: sc })
+        seqs.push(move ids)
+    }
+    let scores = en.gr.rerank_batch(seqs) catch { bcpp.GpuError { message } => fail Refused { status: 500, message: message } }
+    let items: Vec<RankedItem> = []
+    for i in 0u64..scores.len() {
+        items.push(RankedItem { idx: i, score: scores[i] })
     }
     // Insertion sort descending by score (rerank batches are small, <= 100 docs).
     for i in 1u64..items.len() {

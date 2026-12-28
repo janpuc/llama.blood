@@ -66,6 +66,15 @@ pub struct Meta {
     pub refs: Vec<TensorRef>
 }
 
+pub struct ShardPlan {
+    pub layer_start: u32
+    pub layer_end: u32
+    pub src_offs: Vec<u64>
+    pub dst_offs: Vec<u64>
+    pub lens: Vec<u64>
+    pub total_bytes: u64
+}
+
 pub struct Model {
     pub config: Config
     pub buf: Buf
@@ -76,6 +85,7 @@ pub struct Model {
     pub weights: Weights
     pub names: Vec<str>
     pub refs: Vec<TensorRef>
+    pub shard: Option<ShardPlan>
 }
 
 pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError } {
@@ -93,6 +103,109 @@ pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError 
         weights: meta.weights,
         names: meta.names,
         refs: meta.refs,
+        shard: .None,
+    }
+}
+
+priv fn shard_add_ref(r: TensorRef, mut seen: Map<u64, u64>, mut src_offs: Vec<u64>, mut dst_offs: Vec<u64>, mut lens: Vec<u64>, mut cur: u64) -> TensorRef {
+    if r.n_in == 0 { return r }
+    if seen.lookup(r.off) is .Some(mapped_off) {
+        return TensorRef { off: mapped_off, ggml_type: r.ggml_type, n_in: r.n_in, n_out: r.n_out, row_bytes: r.row_bytes }
+    }
+    let aligned = (cur + 255u64) & ~255u64
+    let byte_len = r.row_bytes.to_u64() * r.n_out.to_u64()
+    seen.insert(r.off, aligned)
+    src_offs.push(r.off)
+    dst_offs.push(aligned)
+    lens.push(byte_len)
+    cur = aligned + byte_len
+    TensorRef { off: aligned, ggml_type: r.ggml_type, n_in: r.n_in, n_out: r.n_out, row_bytes: r.row_bytes }
+}
+
+/// Loads only layers `[layer_start, layer_end)` (plus `token_embd` if `layer_start == 0` and
+/// `output_norm` + `output` if `layer_end == config.layers`) into a compact GPU buffer.
+/// Allows large models (Qwen3-8B / 14B / 32B) to run across multiple smaller-VRAM GPUs.
+pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> Model needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let st = try { std.sys.Fs.stat(path.clone())? } catch {
+        std.sys.IoError { kind, path: p } => fail GpuError { message: "cannot stat $p: $kind" }
+    }
+    let file_len = st.len
+    let head = read_head_file(path.clone())?
+    let meta = parse_meta(head, file_len)?
+    let c = meta.config
+    let end = if layer_end == 0 { c.layers } else { layer_end }
+    if layer_start >= end || end > c.layers {
+        fail GpuError { message: "invalid shard layer range [$layer_start, $end) for model with ${c.layers} layers" }
+    }
+    if layer_start == 0 && end == c.layers {
+        return Model.open(g, path)?
+    }
+
+    let has_embed = layer_start == 0
+    let has_head = end == c.layers
+    let seen: Map<u64, u64> = Map.new()
+    let src_offs: Vec<u64> = []
+    let dst_offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let cur: u64 = 0
+    let none = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
+
+    let rope_freqs = shard_add_ref(meta.weights.rope_freqs, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur)
+    let token_embd = if has_embed {
+        shard_add_ref(meta.weights.token_embd, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur)
+    } else { none }
+
+    let local_layers: Vec<Layer> = []
+    for li in layer_start..end {
+        let ly = meta.weights.layers[li.to_u64()]
+        local_layers.push(Layer {
+            attn_norm: shard_add_ref(ly.attn_norm, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            attn_q_norm: shard_add_ref(ly.attn_q_norm, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            attn_k_norm: shard_add_ref(ly.attn_k_norm, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            attn_q: shard_add_ref(ly.attn_q, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            attn_k: shard_add_ref(ly.attn_k, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            attn_v: shard_add_ref(ly.attn_v, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            attn_output: shard_add_ref(ly.attn_output, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            ffn_norm: shard_add_ref(ly.ffn_norm, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            ffn_gate: shard_add_ref(ly.ffn_gate, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            ffn_up: shard_add_ref(ly.ffn_up, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            ffn_down: shard_add_ref(ly.ffn_down, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+        })
+    }
+
+    let output_norm = if has_head {
+        shard_add_ref(meta.weights.output_norm, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur)
+    } else { none }
+    let output = if has_head {
+        shard_add_ref(meta.weights.output, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur)
+    } else { none }
+
+    let total_bytes = (cur + 255u64) & ~255u64
+    let buf = g.load_file_slices(path, src_offs, dst_offs, lens, total_bytes)?
+    let head_bytes = head.len()
+    Model {
+        config: c,
+        buf: buf,
+        file_len: file_len,
+        head: head,
+        head_bytes: head_bytes,
+        weights: Weights {
+            rope_freqs: rope_freqs,
+            token_embd: token_embd,
+            output_norm: output_norm,
+            output: output,
+            layers: local_layers,
+        },
+        names: meta.names,
+        refs: meta.refs,
+        shard: .Some(ShardPlan {
+            layer_start: layer_start,
+            layer_end: end,
+            src_offs: src_offs,
+            dst_offs: dst_offs,
+            lens: lens,
+            total_bytes: total_bytes,
+        }),
     }
 }
 

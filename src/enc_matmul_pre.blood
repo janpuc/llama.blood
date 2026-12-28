@@ -7,11 +7,13 @@ priv const PRE_O: u32 = 64
 priv const PRE_THREADS: u32 = 256
 
 @derive(Copy)
-pub struct MatmulPrePipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv tile: u32 }
+pub struct MatmulPrePipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv tile: u32, priv threads: u32 }
 
 pub fn MatmulPrePipes.open(g: Gpu, s: Shape) -> MatmulPrePipes needs { GpuSys } fails { GpuError } {
     let t = g.info(7u32).to_u32()
     let tile = if t > 0 { t } else { PRE_O }
+    let th = g.info(8u32).to_u32()
+    let threads = if th > 0 { th } else { PRE_THREADS }
     MatmulPrePipes {
         q4_0: g.pipeline("mul_mm_pre_q4_0", s.consts())?,
         q4_1: g.pipeline("mul_mm_pre_q4_1", s.consts())?,
@@ -21,6 +23,7 @@ pub fn MatmulPrePipes.open(g: Gpu, s: Shape) -> MatmulPrePipes needs { GpuSys } 
         f16: g.pipeline("mul_mm_pre_f16", s.consts())?,
         bf16: g.pipeline("mul_mm_pre_bf16", s.consts())?,
         tile: tile,
+        threads: threads,
     }
 }
 
@@ -45,5 +48,5 @@ pub fn MatmulPrePipes.enc(p: MatmulPrePipes, e: Enc, w: Buf, t: TensorRef, x: At
     e.buf(1, x.buf, x.off)?
     e.buf(2, y.buf, y.off)?
     e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
-    e.dispatch([(t.n_out + tile - 1) / tile, (n_rows + tile - 1) / tile, 1u32], [PRE_THREADS, 1u32, 1u32])?
+    e.dispatch([(t.n_out + tile - 1) / tile, (n_rows + tile - 1) / tile, 1u32], [p.threads, 1u32, 1u32])?
 }

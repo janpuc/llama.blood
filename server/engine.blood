@@ -197,7 +197,7 @@ priv fn Engine.step(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Std
 }
 
 /// Starts the oldest request and those that fit with it. False while it still waits for company.
-priv fn Engine.start_group(mut en: Engine, now: u64) -> bool {
+priv fn Engine.start_group(mut en: Engine, now: u64) -> bool needs { bcpp.GpuSys } {
     let waiting: Vec<u64> = []
     let prompts: Vec<Vec<u32>> = []
     for i in 0u64..en.gens.len() {
@@ -262,15 +262,19 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
     let base = en.shared.len()
     // A free row between two busy ones runs a dummy token at the start of its own tail.
     let f = Feed { tok: Vec.filled(rows, 0u32), pos: Vec.filled(rows, base.to_u32()), tail: Vec.filled(rows, 1u32) }
+    let want_logits_mask: u32 = 0
     for g in en.gens {
         if g.phase != Phase.Running { continue }
         let at = base + g.fed.to_u64()
         f.tok[g.slot] = if at < g.prompt.len() { g.prompt[at] } else { g.last }
         f.pos[g.slot] = at.to_u32()
         f.tail[g.slot] = g.fed + 1
+        if at + 1 >= g.prompt.len() && g.sampler is .Some(_) {
+            want_logits_mask = want_logits_mask | (1u32 << g.slot.to_u32())
+        }
     }
     en.gr.set_rows(rows.to_u32())?
-    let best = en.gr.decode_step(f.tok, f.pos, f.tail, rows.to_u32())?
+    let best = en.gr.decode_step_masked(f.tok, f.pos, f.tail, rows.to_u32(), want_logits_mask)?
     for i in 0u64..en.gens.len() {
         if en.gens[i].phase != Phase.Running { continue }
         en.gens[i].fed += 1
@@ -327,7 +331,7 @@ priv fn Engine.end(mut en: Engine, i: u64, why: Finish) {
 }
 
 /// A GPU error ends the running group. Waiting requests get their own try on an empty cache.
-priv fn Engine.fail_running(mut en: Engine, message: str) {
+priv fn Engine.fail_running(mut en: Engine, message: str) needs { bcpp.GpuSys } {
     for i in 0u64..en.gens.len() {
         if en.gens[i].phase == Phase.Running { en.end(i, Finish.Error(message.clone())) }
     }
