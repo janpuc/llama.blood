@@ -403,7 +403,7 @@ def _chat(port, messages, max_tokens=12, temperature=0.0):
 
 def _write_tiny_qwen3_gguf(path):
     r = np.random.default_rng(12345)
-    n_layers, n_embd, n_ff, heads, kv_heads, head_dim = 6, 256, 512, 4, 2, 64
+    n_layers, n_embd, n_ff, heads, kv_heads, head_dim = 6, 512, 512, 4, 2, 128
     q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
 
     bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
