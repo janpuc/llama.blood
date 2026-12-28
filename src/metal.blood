@@ -7,6 +7,10 @@ pub shareable extern service GpuSys {
     priv fn bc_device_info(dev: u64, what: u32) -> u64 = "bc_device_info";
     priv fn bc_map_file(dev: u64, path: [u8], mut out_buf: u64, mut out_file_len: u64) -> i32 = "bc_map_file";
     priv fn bc_load_file_slices(dev: u64, path: [u8], src_offs: [u64], dst_offs: [u64], lens: [u64], total_bytes: u64, mut out_buf: u64) -> i32 = "bc_load_file_slices";
+    priv fn bc_file_open(path: [u8], mut out_file: u64, mut out_len: u64) -> i32 = "bc_file_open";
+    priv fn bc_file_close(handle: u64) = "bc_file_close";
+    priv fn bc_file_prefetch(handle: u64, src_offs: [u64], lens: [u64]) -> i32 = "bc_file_prefetch";
+    priv fn bc_file_copy_to_buf(file_handle: u64, dst_buf: u64, src_offs: [u64], dst_offs: [u64], lens: [u64]) -> i32 = "bc_file_copy_to_buf";
     priv fn bc_net_listen(host: [u8], port: u32, mut out_fd: u64) -> i32 = "bc_net_listen";
     priv fn bc_net_accept(listen_fd: u64, mut out_fd: u64) -> i32 = "bc_net_accept";
     priv fn bc_net_connect(host: [u8], port: u32, timeout_ms: u32, mut out_fd: u64) -> i32 = "bc_net_connect";
@@ -89,6 +93,30 @@ pub fn Gpu.map_file(g: Gpu, path: str, mut file_len: u64) -> Buf needs { GpuSys 
     let raw: u64 = 0
     check(GpuSys.bc_map_file(g.dev, path, mut raw, mut file_len))?
     Buf { raw: raw }
+}
+
+@derive(Copy)
+pub struct MmapFile { priv raw: u64, pub len: u64 }
+
+pub fn MmapFile.open(path: str) -> MmapFile needs { GpuSys } fails { GpuError } {
+    let raw: u64 = 0
+    let flen: u64 = 0
+    check(GpuSys.bc_file_open(path, mut raw, mut flen))?
+    MmapFile { raw: raw, len: flen }
+}
+
+pub fn MmapFile.close(f: MmapFile) needs { GpuSys } {
+    if f.raw != 0 { GpuSys.bc_file_close(f.raw) }
+}
+
+pub fn MmapFile.prefetch(f: MmapFile, src_offs: [u64], lens: [u64]) needs { GpuSys } fails { GpuError } {
+    if f.raw == 0 || src_offs.len() == 0 { return }
+    check(GpuSys.bc_file_prefetch(f.raw, src_offs, lens))?
+}
+
+pub fn MmapFile.copy_to_buf(f: MmapFile, dst: Buf, src_offs: [u64], dst_offs: [u64], lens: [u64]) needs { GpuSys } fails { GpuError } {
+    if src_offs.len() == 0 { return }
+    check(GpuSys.bc_file_copy_to_buf(f.raw, dst.raw, src_offs, dst_offs, lens))?
 }
 
 pub fn Gpu.load_file_slices(g: Gpu, path: str, src_offs: [u64], dst_offs: [u64], lens: [u64], total_bytes: u64) -> Buf needs { GpuSys } fails { GpuError } {

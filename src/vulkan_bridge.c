@@ -79,7 +79,7 @@ static void bc_vk_load_loader(void) {
     }
 }
 
-enum { BC_DEV = 0xB1E0, BC_QUEUE, BC_BUF, BC_LIB, BC_PIPE, BC_CB, BC_ENC };
+enum { BC_DEV = 0xB1E0, BC_QUEUE, BC_BUF, BC_LIB, BC_PIPE, BC_CB, BC_ENC, BC_FILE };
 enum { BC_SLOTS = 8, BC_U32S = 10 };
 
 typedef struct {
@@ -108,6 +108,10 @@ typedef struct {
     uint32_t timestamp_valid_bits;
     bool has_ext_mem_host;
     uint64_t host_align;
+    VkBuffer exp_stg_buf;
+    VkDeviceMemory exp_stg_mem;
+    uint8_t *exp_stg_ptr;
+    size_t exp_stg_len;
 
     // Instance & device dispatch table.
     PFN_vkDestroyInstance DestroyInstance;
@@ -235,10 +239,22 @@ static void *bc_get(uint64_t h, uint32_t kind) {
 static uint64_t bc_handle(void *p) { return (uint64_t)(uintptr_t)p; }
 static bc_dev *bc_dev_ref(bc_dev *d) { atomic_fetch_add(&d->refs, 1); return d; }
 
+typedef struct {
+    uint32_t kind;
+    uint8_t *map;
+    size_t map_len;
+    uint64_t file_len;
+} bc_file;
+
 static void bc_dev_unref(bc_dev *d) {
     if (atomic_fetch_sub(&d->refs, 1) != 1) return;
     if (d->dev) {
         if (d->QueueWaitIdle && d->queue) d->QueueWaitIdle(d->queue);
+        if (d->exp_stg_mem) {
+            if (d->exp_stg_ptr) d->UnmapMemory(d->dev, d->exp_stg_mem);
+            d->FreeMemory(d->dev, d->exp_stg_mem, NULL);
+        }
+        if (d->exp_stg_buf) d->DestroyBuffer(d->dev, d->exp_stg_buf, NULL);
         if (d->pipe_layout) d->DestroyPipelineLayout(d->dev, d->pipe_layout, NULL);
         if (d->cmd_pool) d->DestroyCommandPool(d->dev, d->cmd_pool, NULL);
         d->DestroyDevice(d->dev, NULL);
@@ -1069,6 +1085,194 @@ int32_t bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
     return 0;
 }
 
+int32_t bc_file_open(const uint8_t *path, size_t path_len, uint64_t *out_file, uint64_t *out_len) {
+    char p[4096];
+    if (path_len >= sizeof p) return bc_fail("path too long");
+    memcpy(p, path, path_len);
+    p[path_len] = 0;
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return bc_fail(strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return bc_fail("cannot stat file");
+    }
+    size_t align = (size_t)getpagesize();
+    size_t map_len = ((size_t)st.st_size + align - 1) & ~(align - 1);
+    void *m = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
+    int map_errno = errno;
+    close(fd);
+    if (m == MAP_FAILED) return bc_fail(strerror(map_errno));
+    (void)madvise(m, map_len, MADV_RANDOM);
+    bc_file *f = calloc(1, sizeof *f);
+    if (!f) {
+        munmap(m, map_len);
+        return bc_fail("out of memory");
+    }
+    f->kind = BC_FILE;
+    f->map = (uint8_t *)m;
+    f->map_len = map_len;
+    f->file_len = (uint64_t)st.st_size;
+    *out_file = bc_handle(f);
+    *out_len = f->file_len;
+    return 0;
+}
+
+void bc_file_close(uint64_t handle) {
+    bc_file *f = bc_get(handle, BC_FILE);
+    if (!f) return;
+    if (f->map) munmap(f->map, f->map_len);
+    f->kind = 0;
+    free(f);
+}
+
+int32_t bc_file_prefetch(uint64_t handle, const uint64_t *src_offs, size_t src_n,
+                         const uint64_t *lens, size_t len_n) {
+    bc_file *f = bc_get(handle, BC_FILE);
+    if (!f) return bc_fail("invalid file handle");
+    if (src_n != len_n) return bc_fail("prefetch length mismatch");
+    size_t page = (size_t)getpagesize();
+    for (size_t i = 0; i < src_n; i++) {
+        if (lens[i] == 0 || src_offs[i] >= f->file_len) continue;
+        uint64_t end = src_offs[i] + lens[i];
+        if (end > f->file_len) end = f->file_len;
+        size_t a0 = (size_t)(src_offs[i] & ~((uint64_t)page - 1ull));
+        size_t a1 = (size_t)((end + (uint64_t)page - 1ull) & ~((uint64_t)page - 1ull));
+        if (a1 > f->map_len) a1 = f->map_len;
+        if (a1 > a0) (void)madvise(f->map + a0, a1 - a0, MADV_WILLNEED);
+    }
+    return 0;
+}
+
+static int32_t bc_ensure_exp_stg(bc_dev *d, size_t cap) {
+    if (d->exp_stg_buf && d->exp_stg_len >= cap) return 0;
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = cap,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer buf = VK_NULL_HANDLE;
+    VK_TRY(d->CreateBuffer(d->dev, &bci, NULL, &buf), "vkCreateBuffer(exp_stg)");
+    VkMemoryRequirements mr;
+    d->GetBufferMemoryRequirements(d->dev, buf, &mr);
+    int32_t mt = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                  0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt < 0) {
+        mt = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              0, 0);
+    }
+    if (mt < 0) {
+        d->DestroyBuffer(d->dev, buf, NULL);
+        return bc_fail("no host-visible memory type for expert staging");
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = (uint32_t)mt,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (d->AllocateMemory(d->dev, &mai, NULL, &mem) != VK_SUCCESS) {
+        d->DestroyBuffer(d->dev, buf, NULL);
+        return bc_fail("vkAllocateMemory(exp_stg) failed");
+    }
+    if (d->BindBufferMemory(d->dev, buf, mem, 0) != VK_SUCCESS) {
+        d->FreeMemory(d->dev, mem, NULL);
+        d->DestroyBuffer(d->dev, buf, NULL);
+        return bc_fail("vkBindBufferMemory(exp_stg) failed");
+    }
+    void *ptr = NULL;
+    if (d->MapMemory(d->dev, mem, 0, cap, 0, &ptr) != VK_SUCCESS) {
+        d->FreeMemory(d->dev, mem, NULL);
+        d->DestroyBuffer(d->dev, buf, NULL);
+        return bc_fail("vkMapMemory(exp_stg) failed");
+    }
+    d->exp_stg_buf = buf;
+    d->exp_stg_mem = mem;
+    d->exp_stg_ptr = (uint8_t *)ptr;
+    d->exp_stg_len = cap;
+    return 0;
+}
+
+int32_t bc_file_copy_to_buf(uint64_t file_handle, uint64_t dst_buf,
+                            const uint64_t *src_offs, size_t src_n,
+                            const uint64_t *dst_offs, size_t dst_n,
+                            const uint64_t *lens, size_t len_n) {
+    bc_file *f = bc_get(file_handle, BC_FILE);
+    bc_buf *b = bc_get(dst_buf, BC_BUF);
+    if (!f || !b) return bc_fail("bc_file_copy_to_buf invalid handle");
+    if (src_n != dst_n || src_n != len_n) return bc_fail("bc_file_copy_to_buf slice mismatch");
+    if (b->is_readonly) return bc_fail("destination buffer is read-only");
+    if (src_n == 0) return 0;
+
+    for (size_t i = 0; i < src_n; i++) {
+        if (src_offs[i] > f->file_len || lens[i] > f->file_len - src_offs[i]) {
+            return bc_fail("expert copy source out of bounds");
+        }
+        if (dst_offs[i] > b->len || lens[i] > b->len - dst_offs[i]) {
+            return bc_fail("expert copy dest out of bounds");
+        }
+    }
+
+    if (b->mapped) {
+        for (size_t i = 0; i < src_n; i++) {
+            if (lens[i] > 0) memcpy(b->mapped + dst_offs[i], f->map + src_offs[i], (size_t)lens[i]);
+        }
+        return 0;
+    }
+
+    bc_dev *d = b->dev;
+    const size_t stg_cap = 16u * 1024u * 1024u;
+    if (bc_ensure_exp_stg(d, stg_cap) != 0) return -1;
+
+    VkBufferCopy regions[256];
+    uint32_t n_reg = 0;
+    size_t stg_used = 0;
+
+    for (size_t i = 0; i < src_n; i++) {
+        uint64_t rem = lens[i];
+        uint64_t so = src_offs[i];
+        uint64_t doff = dst_offs[i];
+        while (rem > 0) {
+            if (stg_used == stg_cap || n_reg == 256) {
+                VkCommandBuffer cmd = VK_NULL_HANDLE;
+                int32_t rc = bc_alloc_oneshot_cmd(d, &cmd);
+                if (rc != 0) return rc;
+                d->CmdCopyBuffer(cmd, d->exp_stg_buf, b->buf, n_reg, regions);
+                rc = bc_submit_oneshot(d, cmd);
+                bc_free_cmd(d, cmd);
+                if (rc != 0) return rc;
+                n_reg = 0;
+                stg_used = 0;
+            }
+            size_t avail = stg_cap - stg_used;
+            size_t take = rem < (uint64_t)avail ? (size_t)rem : avail;
+            memcpy(d->exp_stg_ptr + stg_used, f->map + so, take);
+            regions[n_reg++] = (VkBufferCopy){
+                .srcOffset = stg_used,
+                .dstOffset = doff,
+                .size = take,
+            };
+            stg_used += take;
+            so += take;
+            doff += take;
+            rem -= take;
+        }
+    }
+    if (n_reg > 0) {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        int32_t rc = bc_alloc_oneshot_cmd(d, &cmd);
+        if (rc != 0) return rc;
+        d->CmdCopyBuffer(cmd, d->exp_stg_buf, b->buf, n_reg, regions);
+        rc = bc_submit_oneshot(d, cmd);
+        bc_free_cmd(d, cmd);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
     bc_dev *d = bc_get(dev, BC_DEV);
     if (!d) return bc_fail("not a device");
@@ -1216,6 +1420,11 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
     if (strcmp(s, "attn_bidir") == 0) { *words_mask = 1u << 4; *primary_u = 4; *req_tx = 64; return 1; }
     if (strcmp(s, "attn_bidir_batch") == 0) { *words_mask = 1u << 5; *primary_u = 5; *req_tx = 64; return 1; }
     if (strcmp(s, "gather_rows") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "moe_router_f32") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 64; return 1; }
+    if (strcmp(s, "moe_reduce_k") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "moe_gather_rows") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "moe_scatter_add_rows") == 0) { *words_mask = 1u << 4; *primary_u = 4; *req_tx = 256; return 1; }
+    if (strcmp(s, "moe_zero") == 0) { *words_mask = 1u << 1; *primary_u = 1; *req_tx = 256; return 1; }
     return 0;
 }
 

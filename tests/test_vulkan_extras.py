@@ -401,7 +401,7 @@ def _chat(port, messages, max_tokens=12, temperature=0.0):
     return data["choices"][0]["message"]["content"]
 
 
-def _write_tiny_qwen3_gguf(path):
+def _write_tiny_qwen3_gguf(path, perturb_output=0.0):
     r = np.random.default_rng(12345)
     n_layers, n_embd, n_ff, heads, kv_heads, head_dim = 6, 512, 512, 4, 2, 128
     q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
@@ -446,8 +446,11 @@ def _write_tiny_qwen3_gguf(path):
 
     w.add_tensor("token_embd.weight", f16((n_vocab, n_embd), 0.15))
     w.add_tensor("output_norm.weight", f32_ones(n_embd))
-    # Give output projection clear per-vocab margins so greedy argmax is well-separated.
-    w.add_tensor("output.weight", f16((n_vocab, n_embd), 0.25))
+    out_w = (r.standard_normal((n_vocab, n_embd)) * 0.25)
+    if perturb_output > 0.0:
+        r2 = np.random.default_rng(999)
+        out_w = out_w + r2.standard_normal((n_vocab, n_embd)) * perturb_output
+    w.add_tensor("output.weight", out_w.astype(np.float16))
     for l in range(n_layers):
         p = f"blk.{l}."
         w.add_tensor(p + "attn_norm.weight", f32_ones(n_embd))
@@ -551,13 +554,310 @@ def test_fabric_pipeline_e2e():
                         pr.kill()
 
 
+def _metrics(port):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10.0) as r:
+        return r.read().decode("utf-8")
+
+
+def _write_tiny_qwen3moe_gguf(path):
+    """Synthesizes a 6-layer qwen3moe GGUF with R=8, D=128 (matching Qwen3-30B-A3B geometry)
+    and 8 experts (top-2 routing) to exercise MoE routing, LRU GPU hot-cache eviction, and
+    3-stage multi-node MoE pipeline parity."""
+    r = np.random.default_rng(54321)
+    n_layers, n_embd, n_ff_exp = 6, 512, 256
+    heads, kv_heads, head_dim = 8, 1, 128  # R = 8, D = 128
+    n_experts, n_experts_used = 8, 2
+    q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
+
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    b2u = {b: chr(c) for b, c in zip(bs, cs)}
+    tokens = [b2u[b] for b in range(256)] + ["ab", "<|im_start|>", "<|im_end|>", "<|endoftext|>"]
+    types = [1] * 257 + [3, 3, 3]
+    n_vocab = len(tokens)
+
+    w = GGUFWriter(path, "qwen3moe")
+    w.add_uint32("qwen3moe.block_count", n_layers)
+    w.add_uint32("qwen3moe.embedding_length", n_embd)
+    w.add_uint32("qwen3moe.feed_forward_length", n_ff_exp)
+    w.add_uint32("qwen3moe.expert_feed_forward_length", n_ff_exp)
+    w.add_uint32("qwen3moe.expert_count", n_experts)
+    w.add_uint32("qwen3moe.expert_used_count", n_experts_used)
+    w.add_uint32("qwen3moe.attention.head_count", heads)
+    w.add_uint32("qwen3moe.attention.head_count_kv", kv_heads)
+    w.add_uint32("qwen3moe.attention.key_length", head_dim)
+    w.add_uint32("qwen3moe.context_length", 256)
+    w.add_float32("qwen3moe.rope.freq_base", 10000000.0)
+    w.add_float32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_string("tokenizer.ggml.model", "gpt2")
+    w.add_string("tokenizer.ggml.pre", "qwen2")
+    w.add_token_list(tokens)
+    w.add_token_types(types)
+    w.add_array("tokenizer.ggml.merges", ["a b"])
+    w.add_bool("tokenizer.ggml.add_bos_token", False)
+    w.add_uint32("tokenizer.ggml.eos_token_id", 258)
+    w.add_string("tokenizer.chat_template", "<|im_start|>")
+
+    def f16(shape, scale=0.06):
+        return (r.standard_normal(shape) * scale).astype(np.float16)
+
+    def f32(shape, scale=0.1):
+        return (r.standard_normal(shape) * scale).astype(np.float32)
+
+    def f32_ones(n_len):
+        return (1.0 + r.standard_normal((n_len,)) * 0.05).astype(np.float32)
+
+    w.add_tensor("token_embd.weight", f16((n_vocab, n_embd), 0.15))
+    w.add_tensor("output_norm.weight", f32_ones(n_embd))
+    w.add_tensor("output.weight", f16((n_vocab, n_embd), 0.25))
+    for l in range(n_layers):
+        p = f"blk.{l}."
+        w.add_tensor(p + "attn_norm.weight", f32_ones(n_embd))
+        w.add_tensor(p + "attn_q_norm.weight", f32_ones(head_dim))
+        w.add_tensor(p + "attn_k_norm.weight", f32_ones(head_dim))
+        w.add_tensor(p + "attn_q.weight", f16((q_dim, n_embd)))
+        w.add_tensor(p + "attn_k.weight", f16((kv_dim, n_embd)))
+        w.add_tensor(p + "attn_v.weight", f16((kv_dim, n_embd)))
+        w.add_tensor(p + "attn_output.weight", f16((n_embd, q_dim)))
+        w.add_tensor(p + "ffn_norm.weight", f32_ones(n_embd))
+        w.add_tensor(p + "ffn_gate_inp.weight", f32((n_experts, n_embd), 0.3))
+        w.add_tensor(p + "ffn_gate_exps.weight", f16((n_experts, n_ff_exp, n_embd)))
+        w.add_tensor(p + "ffn_up_exps.weight", f16((n_experts, n_ff_exp, n_embd)))
+        w.add_tensor(p + "ffn_down_exps.weight", f16((n_experts, n_embd, n_ff_exp)))
+
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def test_qwen3moe_fabric_e2e():
+    srv_bin = "./llama-blood-server"
+    if not os.path.exists(srv_bin):
+        print("  qwen3moe_fabric_3stage SKIP (no ./llama-blood-server)")
+        return
+
+    msg1 = [{"role": "user", "content": "hello world from qwen3 moe"}]
+    msg2 = [
+        {"role": "user", "content": "hello world from qwen3 moe"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "another turn"},
+    ]
+
+    with tempfile.TemporaryDirectory() as d:
+        gguf_path = os.path.join(d, "tiny-qwen3moe.gguf")
+        _write_tiny_qwen3moe_gguf(gguf_path)
+
+        # 1. Single-node MoE baseline with tiny 1 MiB expert cache (forces real LRU evictions!)
+        p_single = _free_port()
+        proc_s = subprocess.Popen(
+            [srv_bin, gguf_path, "--port", str(p_single), "--ctx", "256", "--tail", "64",
+             "--agents", "1", "--kv-q8", "--expert-cache-mb", "1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_health(p_single, proc_s)
+            ref1 = _chat(p_single, msg1, max_tokens=10, temperature=0.0)
+            ref2 = _chat(p_single, msg2, max_tokens=10, temperature=0.0)
+            m_single = _metrics(p_single)
+            assert "llamacpp:moe_cache_misses_total" in m_single, f"missing moe metrics:\n{m_single}"
+        finally:
+            if proc_s.poll() is None:
+                proc_s.terminate()
+                proc_s.wait(timeout=10)
+
+        # 2. 3-stage MoE pipeline: [0..2) -> [2..4) -> [4..6) with LRU cache on every stage
+        p_coord, p_w1, h_w1, p_w2, h_w2 = (_free_port() for _ in range(5))
+        procs = []
+        try:
+            procs.append(subprocess.Popen(
+                [srv_bin, gguf_path, "--worker", "--layer-start", "4", "--layer-end", "6",
+                 "--port", str(p_w2), "--health-port", str(h_w2), "--ctx", "256", "--tail", "64",
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            procs.append(subprocess.Popen(
+                [srv_bin, gguf_path, "--worker", "--layer-start", "2", "--layer-end", "4",
+                 "--port", str(p_w1), "--health-port", str(h_w1), "--ctx", "256", "--tail", "64",
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            _wait_health(h_w1, procs[1])
+            _wait_health(h_w2, procs[0])
+            procs.append(subprocess.Popen(
+                [srv_bin, gguf_path, "--layer-start", "0", "--layer-end", "2",
+                 "--peers", f"127.0.0.1:{p_w1},127.0.0.1:{p_w2}",
+                 "--port", str(p_coord), "--ctx", "256", "--tail", "64",
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            _wait_health(p_coord, procs[2])
+
+            got1 = _chat(p_coord, msg1, max_tokens=10, temperature=0.0)
+            got2 = _chat(p_coord, msg2, max_tokens=10, temperature=0.0)
+            got_sampled = _chat(p_coord, msg1, max_tokens=6, temperature=0.8)
+
+            assert got1 == ref1, f"moe fabric turn1 mismatch: got={got1!r} ref={ref1!r}"
+            assert got2 == ref2, f"moe fabric turn2 mismatch: got={got2!r} ref={ref2!r}"
+            assert len(got_sampled) > 0, "moe fabric sampled output empty"
+            print(f"  qwen3moe_fabric_3stage turn1=exact turn2=exact sampled_len={len(got_sampled)} PASS")
+        except Exception:
+            for idx, pr in enumerate(procs):
+                pr.terminate()
+                try:
+                    _, err = pr.communicate(timeout=5)
+                    sys.stderr.write(f"--- moe proc {idx} stderr ---\n{err.decode('utf-8', 'replace')}\n")
+                except Exception:
+                    pass
+            raise
+        finally:
+            for pr in procs:
+                if pr.poll() is None:
+                    pr.terminate()
+                    try:
+                        pr.wait(timeout=5)
+                    except Exception:
+                        pr.kill()
+
+
+def test_speculative_decoding_e2e():
+    srv_bin = "./llama-blood-server"
+    if not os.path.exists(srv_bin):
+        print("  speculative_decoding SKIP (no ./llama-blood-server)")
+        return
+
+    msg1 = [{"role": "user", "content": "speculative decoding test prompt"}]
+    msg2 = [
+        {"role": "user", "content": "speculative decoding test prompt"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "follow up question"},
+    ]
+
+    with tempfile.TemporaryDirectory() as d:
+        target_path = os.path.join(d, "target.gguf")
+        draft_path = os.path.join(d, "draft.gguf")
+        moe_path = os.path.join(d, "moe_target.gguf")
+        _write_tiny_qwen3_gguf(target_path, perturb_output=0.0)
+        _write_tiny_qwen3_gguf(draft_path, perturb_output=0.12)
+        _write_tiny_qwen3moe_gguf(moe_path)
+
+        # 1. Dense baseline (no draft)
+        p_base = _free_port()
+        pr_base = subprocess.Popen(
+            [srv_bin, target_path, "--port", str(p_base), "--ctx", "256", "--tail", "64", "--agents", "1", "--kv-q8"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_health(p_base, pr_base)
+            ref1 = _chat(p_base, msg1, max_tokens=14, temperature=0.0)
+            ref2 = _chat(p_base, msg2, max_tokens=14, temperature=0.0)
+        finally:
+            if pr_base.poll() is None:
+                pr_base.terminate()
+                pr_base.wait(timeout=10)
+
+        # 2. Single-node speculative decoding with perturbed draft (forces accept + reject + truncate)
+        p_spec = _free_port()
+        pr_spec = subprocess.Popen(
+            [srv_bin, target_path, "--draft-model", draft_path, "--draft-k", "4",
+             "--port", str(p_spec), "--ctx", "256", "--tail", "64", "--agents", "1", "--kv-q8"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_health(p_spec, pr_spec)
+            got1 = _chat(p_spec, msg1, max_tokens=14, temperature=0.0)
+            got2 = _chat(p_spec, msg2, max_tokens=14, temperature=0.0)
+            m_spec = _metrics(p_spec)
+            assert got1 == ref1, f"spec single turn1 mismatch: got={got1!r} ref={ref1!r}"
+            assert got2 == ref2, f"spec single turn2 mismatch: got={got2!r} ref={ref2!r}"
+            assert "llamacpp:speculative_drafted_total" in m_spec, f"missing spec metrics:\n{m_spec}"
+        finally:
+            if pr_spec.poll() is None:
+                pr_spec.terminate()
+                pr_spec.wait(timeout=10)
+
+        # 3. 3-stage MoE baseline vs 3-stage MoE + dense draft speculative decoding
+        p_mbase = _free_port()
+        pr_mb = subprocess.Popen(
+            [srv_bin, moe_path, "--port", str(p_mbase), "--ctx", "256", "--tail", "64",
+             "--agents", "1", "--kv-q8", "--expert-cache-mb", "1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_health(p_mbase, pr_mb)
+            mref1 = _chat(p_mbase, msg1, max_tokens=12, temperature=0.0)
+            mref2 = _chat(p_mbase, msg2, max_tokens=12, temperature=0.0)
+        finally:
+            if pr_mb.poll() is None:
+                pr_mb.terminate()
+                pr_mb.wait(timeout=10)
+
+        p_coord, p_w1, h_w1, p_w2, h_w2 = (_free_port() for _ in range(5))
+        procs = []
+        try:
+            procs.append(subprocess.Popen(
+                [srv_bin, moe_path, "--worker", "--layer-start", "4", "--layer-end", "6",
+                 "--port", str(p_w2), "--health-port", str(h_w2), "--ctx", "256", "--tail", "64",
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            procs.append(subprocess.Popen(
+                [srv_bin, moe_path, "--worker", "--layer-start", "2", "--layer-end", "4",
+                 "--port", str(p_w1), "--health-port", str(h_w1), "--ctx", "256", "--tail", "64",
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            _wait_health(h_w1, procs[1])
+            _wait_health(h_w2, procs[0])
+            procs.append(subprocess.Popen(
+                [srv_bin, moe_path, "--layer-start", "0", "--layer-end", "2",
+                 "--peers", f"127.0.0.1:{p_w1},127.0.0.1:{p_w2}",
+                 "--draft-model", draft_path, "--draft-k", "4",
+                 "--port", str(p_coord), "--ctx", "256", "--tail", "64",
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            _wait_health(p_coord, procs[2])
+
+            mgot1 = _chat(p_coord, msg1, max_tokens=12, temperature=0.0)
+            mgot2 = _chat(p_coord, msg2, max_tokens=12, temperature=0.0)
+            assert mgot1 == mref1, f"spec moe fabric turn1 mismatch: got={mgot1!r} ref={mref1!r}"
+            assert mgot2 == mref2, f"spec moe fabric turn2 mismatch: got={mgot2!r} ref={mref2!r}"
+            print("  speculative_decoding   dense_single=exact moe_3stage_fabric=exact PASS")
+        except Exception:
+            for idx, pr in enumerate(procs):
+                pr.terminate()
+                try:
+                    _, err = pr.communicate(timeout=5)
+                    sys.stderr.write(f"--- spec proc {idx} stderr ---\n{err.decode('utf-8', 'replace')}\n")
+                except Exception:
+                    pass
+            raise
+        finally:
+            for pr in procs:
+                if pr.poll() is None:
+                    pr.terminate()
+                    try:
+                        pr.wait(timeout=5)
+                    except Exception:
+                        pr.kill()
+
+
 def main():
-    print("Vulkan extras suite (Q8 KV + BERT + batched BERT + UnigramTokenizer + 3-stage fabric):")
+    print("Vulkan extras suite (Q8 KV + BERT + batched BERT + UnigramTokenizer + 3-stage fabric + MoE + speculative):")
     test_kv_q8()
     test_bert_kernels()
     test_bert_batch_kernels()
     test_unigram_tokenizer()
     test_fabric_pipeline_e2e()
+    test_qwen3moe_fabric_e2e()
+    test_speculative_decoding_e2e()
     print("PASS")
 
 

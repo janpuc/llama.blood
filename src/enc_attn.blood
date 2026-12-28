@@ -12,9 +12,10 @@ pub fn AttnPipes.open(g: Gpu, s: Shape) -> AttnPipes needs { GpuSys } fails { Gp
 }
 
 pub fn AttnPipes.open_ex(g: Gpu, s: Shape, kv_q8: bool) -> AttnPipes needs { GpuSys } fails { GpuError } {
-    // For B=16, dispatch two 8-agent slices along grid.x using the zero-spill B=8 kernel (L2-shared KV).
-    let br = if s.rows == 16 { 8u32 } else { s.rows }
-    let name = "attn_prefix_b${br}_r${s.heads / s.kv_heads}_d${s.head_dim}"
+    let r = s.heads / s.kv_heads
+    // For R>=8, B=4 keeps LDS at 16 KB (within 32 KB limit). For B=16, dispatch slices along grid.x.
+    let br = if r >= 8 && s.rows >= 4 { 4u32 } else if s.rows == 16 { 8u32 } else { s.rows }
+    let name = "attn_prefix_b${br}_r${r}_d${s.head_dim}"
     let c = [s.rows, s.heads, s.kv_heads, s.head_dim, if kv_q8 { s.chunk | 0x80000000u32 } else { s.chunk }]
     AttnPipes { prefix: g.pipeline(name, c)?, merge: g.pipeline("attn_merge", s.consts())? }
 }
@@ -31,7 +32,9 @@ pub fn AttnPipes.enc_prefix(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At
     e.params(5, a.words())?
     // Schedule the 2 8-agent halves on grid.x when B=16 so both halves hit the exact same 512-token
     // KV chunk simultaneously in M4's L2 cache!
-    let gx = if s.rows == 16 { 2u32 } else { 1u32 }
+    let r = s.heads / s.kv_heads
+    let br = if r >= 8 && s.rows >= 4 { 4u32 } else if s.rows == 16 { 8u32 } else { s.rows }
+    let gx = s.rows / br
     e.dispatch([gx, s.kv_heads, a.n_prefix_parts], [s.head_dim, 1u32, 1u32])?
 }
 

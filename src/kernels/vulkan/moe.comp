@@ -1,0 +1,109 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Mixture-of-Experts (Qwen3-MoE / A3B) Vulkan compute kernels:
+// - moe_router_f32:       [n_rows, n_experts] = xn [n_rows, n_embd] * W_gate_inp^T [n_experts, n_embd]
+// - moe_reduce_k:         out [n_embd] = sum_{k=0..K-1} w[k] * tmp[k, n_embd]
+// - moe_gather_rows:      dst [m, n_embd] = src[row_ids[i], :]
+// - moe_scatter_add_rows: dst[row_ids[i], :] += weights[i] * src[i, :]
+// - moe_zero:             buf[0..count] = 0.0
+
+#if defined(OP_MOE_ROUTER_F32)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared float dot_part[16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint e = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint n_embd = pc.u[0];
+    uint n_experts = pc.u[1];
+    uint n_rows = pc.u[2];
+    if (e >= n_experts || row >= n_rows) return;
+
+    uint64_t w_base = pc.ptr[0] + uint64_t(e) * uint64_t(n_embd) * 4ul;
+    uint64_t x_base = pc.ptr[1] + uint64_t(row) * uint64_t(n_embd) * 4ul;
+    float acc = 0.0;
+    for (uint j = tid; j < n_embd; j += 64u) {
+        float wv = ROF32Buf(w_base + uint64_t(j) * 4ul).v[0];
+        float xv = ROF32Buf(x_base + uint64_t(j) * 4ul).v[0];
+        acc = fma(wv, xv, acc);
+    }
+
+    float s = subgroupAdd(acc);
+    uint n_sg = gl_NumSubgroups;
+    if (n_sg > 1u) {
+        if (subgroupElect()) dot_part[gl_SubgroupID] = s;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint sg = 0u; sg < n_sg; sg++) tot += dot_part[sg];
+            F32Buf(pc.ptr[2] + (uint64_t(row) * uint64_t(n_experts) + uint64_t(e)) * 4ul).v[0] = tot;
+        }
+    } else if (tid == 0u) {
+        F32Buf(pc.ptr[2] + (uint64_t(row) * uint64_t(n_experts) + uint64_t(e)) * 4ul).v[0] = s;
+    }
+}
+#endif
+
+#if defined(OP_MOE_REDUCE_K)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint n_embd = pc.u[0];
+    uint k_cnt = pc.u[1];
+    if (j >= n_embd) return;
+
+    float acc = 0.0;
+    for (uint k = 0u; k < k_cnt; k++) {
+        float wk = ROF32Buf(pc.ptr[1] + uint64_t(k) * 4ul).v[0];
+        float v = ROF32Buf(pc.ptr[0] + (uint64_t(k) * uint64_t(n_embd) + uint64_t(j)) * 4ul).v[0];
+        acc = fma(wk, v, acc);
+    }
+    F32Buf(pc.ptr[2] + uint64_t(j) * 4ul).v[0] = acc;
+}
+#endif
+
+#if defined(OP_MOE_GATHER_ROWS)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint i = gl_GlobalInvocationID.y;
+    uint n_embd = pc.u[0];
+    uint m = pc.u[1];
+    if (j >= n_embd || i >= m) return;
+    uint src_row = U32Buf(pc.ptr[2] + uint64_t(i) * 4ul).v[0];
+    float v = ROF32Buf(pc.ptr[0] + (uint64_t(src_row) * uint64_t(n_embd) + uint64_t(j)) * 4ul).v[0];
+    F32Buf(pc.ptr[1] + (uint64_t(i) * uint64_t(n_embd) + uint64_t(j)) * 4ul).v[0] = v;
+}
+#endif
+
+#if defined(OP_MOE_SCATTER_ADD_ROWS)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint i = gl_GlobalInvocationID.y;
+    uint n_embd = pc.u[0];
+    uint m = pc.u[1];
+    if (j >= n_embd || i >= m) return;
+    uint dst_row = U32Buf(pc.ptr[2] + uint64_t(i) * 4ul).v[0];
+    float w = ROF32Buf(pc.ptr[3] + uint64_t(i) * 4ul).v[0];
+    float v = ROF32Buf(pc.ptr[0] + (uint64_t(i) * uint64_t(n_embd) + uint64_t(j)) * 4ul).v[0];
+    uint64_t dst_off = (uint64_t(dst_row) * uint64_t(n_embd) + uint64_t(j)) * 4ul;
+    F32Buf(pc.ptr[1] + dst_off).v[0] = fma(w, v, F32Buf(pc.ptr[1] + dst_off).v[0]);
+}
+#endif
+
+#if defined(OP_MOE_ZERO)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u[0]) return;
+    F32Buf(pc.ptr[0] + uint64_t(i) * 4ul).v[0] = 0.0;
+}
+#endif

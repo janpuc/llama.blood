@@ -298,7 +298,7 @@ void main() {
 #define D_VAL 128
 #endif
 
-const uint QB = 8u;
+const uint QB = (R_VAL >= 8u) ? 4u : 8u;
 const uint M_VAL = QB * R_VAL;
 layout(local_size_x = D_VAL, local_size_y = 1, local_size_z = 1) in;
 

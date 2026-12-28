@@ -44,5 +44,6 @@ pub fn AttnTailPipes.enc_prefill(p: AttnTailPipes, e: Enc, s: Shape, a: AttnPara
     e.buf(3, out.buf, out.off)?
     e.params(4, a.words())?
     e.params(5, [n])?
-    e.dispatch([s.kv_heads, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
+    let qb = if s.heads / s.kv_heads >= 8 { 4u32 } else { 8u32 }
+    e.dispatch([s.kv_heads, (n + qb - 1) / qb, 1u32], [s.head_dim, 1u32, 1u32])?
 }

@@ -22,10 +22,18 @@ pub struct Graph {
     pub layer_end: u32
     pub has_embed: bool
     pub has_head: bool
+    pub is_moe: bool
     priv path: str
     priv shard: Option<ShardPlan>
     priv peers: Vec<FabricPeer>
     priv remote_logits: Vec<Vec<f32>>
+    priv moe_pipes: Option<MoePipes>
+    priv moe_cache: Option<ExpertCache>
+    priv moe_router: Buf
+    priv moe_tmp: Buf
+    priv moe_in: Buf
+    priv moe_rows: Buf
+    priv moe_weights: Buf
     priv inv_freq_bytes: Vec<u8>
     priv g: Gpu
     priv w: Buf
@@ -118,6 +126,10 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
 }
 
 pub fn Graph.open_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32, kv_q8: bool) -> Graph needs { GpuSys } fails { GpuError } {
+    Graph.open_moe(g, m, max_prefix, max_tail, max_agents, kv_q8, 0u32)?
+}
+
+pub fn Graph.open_moe(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32, kv_q8: bool, expert_cache_mb: u32) -> Graph needs { GpuSys } fails { GpuError } {
     let c = m.config
     if max_agents == 0 || max_agents > 16 { fail GpuError { message: "max_agents must be 1 to 16, got $max_agents" } }
     let rows = if max_agents > 8 { 16u32 } else if max_agents > 1 { 8u32 } else { 1u32 }
@@ -126,6 +138,12 @@ pub fn Graph.open_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agent
     let p = open_row_pipes(g, c, rows, kv_q8)?
     let s = p.shape
     let mm_pre = MatmulPrePipes.open(g, s)?
+    let is_moe = c.n_experts > 0
+    let moe_pipes: Option<MoePipes> = if is_moe { .Some(MoePipes.open(g, s)?) } else { .None }
+    let min_slots = if is_moe { std.num.max(16u32, c.n_experts_used * 2u32) } else { 0u32 }
+    let moe_cache: Option<ExpertCache> = if is_moe {
+        .Some(ExpertCache.open(g, m.path.clone(), m.weights.layers, expert_cache_mb, min_slots)?)
+    } else { .None }
 
     // inv_freq[i] = base^(-2i/D) / rope_freqs[i], in f64 like tests/ref_numpy.py. Without
     // rope_freqs the divisor is 1; the loader refuses a scaled model that lacks them.
@@ -165,8 +183,9 @@ pub fn Graph.open_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agent
     let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
     let hd = c.heads.to_u64() * c.head_dim.to_u64()
     let e = c.n_embd.to_u64()
-    let f = c.n_ff.to_u64()
+    let f = if is_moe { c.n_ff_exp.to_u64() } else { c.n_ff.to_u64() }
     let r = rows.to_u64()
+    let logits_r = std.num.max(r, 16u64)
     let nb: u64 = if r > PREFILL_CHUNK.to_u64() { r } else { PREFILL_CHUNK.to_u64() }
     let shared_elems = l * gd * cap_p.to_u64()
     let tail_elems = r * l * gd * cap_t.to_u64()
@@ -179,7 +198,12 @@ pub fn Graph.open_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agent
     let slot_bytes = if kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
     let shared_bytes = l * c.kv_heads.to_u64() * cap_p.to_u64() * slot_bytes
     let tail_bytes = r * l * c.kv_heads.to_u64() * cap_t.to_u64() * slot_bytes
-    let logits_bytes = if has_head { r * c.n_vocab.to_u64() * 4 } else { 16u64 }
+    let logits_bytes = if has_head { logits_r * c.n_vocab.to_u64() * 4 } else { 16u64 }
+    let k_used = if is_moe { c.n_experts_used.to_u64() } else { 1u64 }
+    let moe_router_bytes = if is_moe { nb * c.n_experts.to_u64() * 4 } else { 16u64 }
+    let moe_tmp_bytes = if is_moe { std.num.max(nb, k_used) * e * 4 } else { 16u64 }
+    let moe_in_bytes = if is_moe { nb * e * 4 } else { 16u64 }
+    let moe_idx_bytes = if is_moe { nb * k_used * 4 } else { 16u64 }
     let max_parts = (cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
     let gr = Graph {
         config: c,
@@ -194,10 +218,18 @@ pub fn Graph.open_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agent
         layer_end: layer_end,
         has_embed: has_embed,
         has_head: has_head,
-        path: "",
+        is_moe: is_moe,
+        path: m.path.clone(),
         shard: move shard,
         peers: [],
         remote_logits: [],
+        moe_pipes: moe_pipes,
+        moe_cache: move moe_cache,
+        moe_router: g.buffer(moe_router_bytes)?,
+        moe_tmp: g.buffer(moe_tmp_bytes)?,
+        moe_in: g.buffer(moe_in_bytes)?,
+        moe_rows: g.buffer(moe_idx_bytes)?,
+        moe_weights: g.buffer(moe_idx_bytes)?,
         inv_freq_bytes: inv_copy,
         g: g,
         w: m.buf,
@@ -237,7 +269,7 @@ pub fn Graph.open_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agent
         pos: g.buffer(nb * 4)?,
         row_base: g.buffer(nb * 4)?,
         tail_len: g.buffer(r * 4)?,
-        argmax: g.buffer(r * 4)?,
+        argmax: g.buffer(logits_r * 4)?,
         io: [],
         eog: [128001u32, 128008, 128009],
         sizes: [],
@@ -283,6 +315,20 @@ pub fn Graph.attach_peers(mut gr: Graph, peer_addrs: [str], retries: u32) needs 
     std.sys.Stdio.eprintln("fabric: connected ${gr.peers.len()} peers, covering layers [0..${c.layers}) (local [0..${gr.layer_end}))")
 }
 
+/// Human-readable summary of the MoE expert cache, or empty string for dense models.
+pub fn Graph.moe_cache_summary(gr: Graph) -> str {
+    if gr.moe_cache is .Some(ec) {
+        return "${ec.n_slots}/${ec.total_exps} slots (${ec.cache_bytes / 1_048_576} MiB GTT, ${ec.slot_stride / 1024} KiB/expert)"
+    }
+    ""
+}
+
+/// MoE expert cache (hits, misses) counters.
+pub fn Graph.moe_stats(gr: Graph) -> (u64, u64) {
+    if gr.moe_cache is .Some(ec) { return (ec.hits, ec.misses) }
+    (0u64, 0u64)
+}
+
 /// Records the model file path so `sleep` and `wake` can release and re-map GPU buffers.
 pub fn Graph.set_sleep_path(mut gr: Graph, path: str) { gr.path = path.clone() }
 
@@ -314,6 +360,15 @@ pub fn Graph.sleep_local(mut gr: Graph) needs { GpuSys } {
     gr.row_base.release()
     gr.tail_len.release()
     gr.argmax.release()
+    gr.moe_router.release()
+    gr.moe_tmp.release()
+    gr.moe_in.release()
+    gr.moe_rows.release()
+    gr.moe_weights.release()
+    if std.mem.take(mut gr.moe_cache) is .Some(ec) {
+        ec.sleep()
+        gr.moe_cache = .Some(move ec)
+    }
     gr.prefix_len = 0
     gr.sleeping = true
 }
@@ -334,13 +389,19 @@ pub fn Graph.wake(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
     let hd = c.heads.to_u64() * c.head_dim.to_u64()
     let e = c.n_embd.to_u64()
-    let f = c.n_ff.to_u64()
+    let f = if gr.is_moe { c.n_ff_exp.to_u64() } else { c.n_ff.to_u64() }
     let r = gr.rows.to_u64()
+    let logits_r = std.num.max(r, 16u64)
     let nb: u64 = if r > PREFILL_CHUNK.to_u64() { r } else { PREFILL_CHUNK.to_u64() }
     let slot_bytes = if gr.kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
     let shared_bytes = l * c.kv_heads.to_u64() * gr.cap_p.to_u64() * slot_bytes
     let tail_bytes = r * l * c.kv_heads.to_u64() * gr.cap_t.to_u64() * slot_bytes
-    let logits_bytes = if gr.has_head { r * c.n_vocab.to_u64() * 4 } else { 16u64 }
+    let logits_bytes = if gr.has_head { logits_r * c.n_vocab.to_u64() * 4 } else { 16u64 }
+    let k_used = if gr.is_moe { c.n_experts_used.to_u64() } else { 1u64 }
+    let moe_router_bytes = if gr.is_moe { nb * c.n_experts.to_u64() * 4 } else { 16u64 }
+    let moe_tmp_bytes = if gr.is_moe { std.num.max(nb, k_used) * e * 4 } else { 16u64 }
+    let moe_in_bytes = if gr.is_moe { nb * e * 4 } else { 16u64 }
+    let moe_idx_bytes = if gr.is_moe { nb * k_used * 4 } else { 16u64 }
     let max_parts = (gr.cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
 
     match gr.shard {
@@ -376,7 +437,23 @@ pub fn Graph.wake(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     gr.pos = gr.g.buffer(nb * 4)?
     gr.row_base = gr.g.buffer(nb * 4)?
     gr.tail_len = gr.g.buffer(r * 4)?
-    gr.argmax = gr.g.buffer(r * 4)?
+    gr.argmax = gr.g.buffer(logits_r * 4)?
+    gr.moe_router = gr.g.buffer(moe_router_bytes)?
+    gr.moe_tmp = gr.g.buffer(moe_tmp_bytes)?
+    gr.moe_in = gr.g.buffer(moe_in_bytes)?
+    gr.moe_rows = gr.g.buffer(moe_idx_bytes)?
+    gr.moe_weights = gr.g.buffer(moe_idx_bytes)?
+    if std.mem.take(mut gr.moe_cache) is .Some(ec) {
+        try {
+            ec.wake(gr.g)?
+            gr.moe_cache = .Some(move ec)
+        } catch {
+            err => {
+                gr.moe_cache = .Some(move ec)
+                fail err
+            }
+        }
+    }
     gr.prefix_len = 0
     gr.sleeping = false
     for p in gr.peers {
@@ -441,9 +518,216 @@ priv fn Graph.enc_qk_norm(gr: Graph, e: Enc, ly: Layer, n: u32) needs { GpuSys }
     e.barrier()?
 }
 
-/// Layers `from..to` of one prefill chunk of `n` tokens starting at shared position `pos0`.
+/// Runs the MoE FFN for layer `li` on `n` rows and returns an open command buffer after the
+/// residual add (and optional fused `next_norm_off`) so the caller can append the next layer's
+/// attention+router or the final lm_head in the same submission.
+priv fn Graph.run_moe_ffn_into(mut gr: Graph, li: u64, n: u32, pre: bool, next_norm_off: u64) -> Enc needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let ly = gr.layers[li]
+    let .Some(mp) = gr.moe_pipes else { fail GpuError { message: "moe: missing pipelines" } }
+    let n_exp = c.n_experts
+    let k_used = c.n_experts_used
+    let e_dim = c.n_embd.to_u64()
+    let f_dim = c.n_ff_exp.to_u64()
+
+    let router_logits = read_f32(gr.moe_router, 0, n.to_u64() * n_exp.to_u64())?
+    let (exp_ids, exp_w) = moe_route_topk(router_logits, n, n_exp, k_used)
+
+    // Fast path for single-token decode: parallel gate+up for all K experts, single swiglu,
+    // parallel down for all K experts, then weighted sum reduction in one command buffer.
+    if n == 1 && !pre {
+        let slots: Vec<u32> = []
+        let ec_buf = gr.w
+        let gate_refs: Vec<TensorRef> = []
+        let up_refs: Vec<TensorRef> = []
+        let down_refs: Vec<TensorRef> = []
+        if std.mem.take(mut gr.moe_cache) is .Some(ec) {
+            try {
+                slots = ec.ensure_batch(li, ly, exp_ids)?
+                ec_buf = ec.buf
+                for k in 0u64..k_used.to_u64() {
+                    let s = slots[k]
+                    gate_refs.push(ec.gate_ref(ly, s))
+                    up_refs.push(ec.up_ref(ly, s))
+                    down_refs.push(ec.down_ref(ly, s))
+                }
+                gr.moe_cache = .Some(move ec)
+            } catch {
+                err => {
+                    gr.moe_cache = .Some(move ec)
+                    fail err
+                }
+            }
+        } else {
+            fail GpuError { message: "moe: missing expert cache" }
+        }
+
+        gr.io.clear()
+        for wv in exp_w { gr.io.push_u32_le(wv.to_bits()) }
+        gr.moe_weights.write(0, gr.io)?
+
+        let e = gr.g.begin()?
+        for k in 0u64..k_used.to_u64() {
+            gr.mm.enc(e, ec_buf, gate_refs[k], at(gr.xn, 0), at(gr.gate, k * f_dim * 4), 1u32)?
+            gr.mm.enc(e, ec_buf, up_refs[k], at(gr.xn, 0), at(gr.up, k * f_dim * 4), 1u32)?
+        }
+        e.barrier()?
+        gr.ops.enc_swiglu(e, at(gr.gate, 0), at(gr.up, 0), at(gr.act, 0), k_used * c.n_ff_exp)?
+        e.barrier()?
+        for k in 0u64..k_used.to_u64() {
+            gr.mm.enc(e, ec_buf, down_refs[k], at(gr.act, k * f_dim * 4), at(gr.moe_tmp, k * e_dim * 4), 1u32)?
+        }
+        e.barrier()?
+        mp.enc_reduce_k(e, gr.moe_tmp, gr.moe_weights, gr.o, c.n_embd, k_used)?
+        e.barrier()?
+        if next_norm_off != 0 {
+            gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, next_norm_off), at(gr.xn, 0), 1u32, c.n_embd, c.norm_eps)?
+        } else {
+            gr.ops.enc_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.x, 0), c.n_embd)?
+        }
+        e.barrier()?
+        return e
+    }
+
+    // Batched path for prefill, speculative verification, and multi-row decode: group (row, k)
+    // pairs by expert id, chunk to fit `ec.n_slots`, and run gather -> gate/up -> swiglu ->
+    // down -> scatter_add into `gr.o`.
+    let by_exp_rows: Vec<Vec<u32>> = []
+    let by_exp_w: Vec<Vec<f32>> = []
+    for _e in 0u32..n_exp {
+        by_exp_rows.push([])
+        by_exp_w.push([])
+    }
+    let active: Vec<u32> = []
+    let ku64 = k_used.to_u64()
+    for r in 0u32..n {
+        let base = r.to_u64() * ku64
+        for k in 0u64..ku64 {
+            let eid = exp_ids[base + k]
+            let ei = eid.to_u64()
+            if by_exp_rows[ei].is_empty() { active.push(eid) }
+            by_exp_rows[ei].push(r)
+            by_exp_w[ei].push(exp_w[base + k])
+        }
+    }
+
+    let max_chunk: u64 = 16
+    if gr.moe_cache is .Some(ec) { max_chunk = ec.n_slots.to_u64() }
+    let ne = n * c.n_embd
+    let ci: u64 = 0
+    while ci < active.len() {
+        let cend = if ci + max_chunk < active.len() { ci + max_chunk } else { active.len() }
+        let chunk_eids = active[ci..cend]
+        let is_first = ci == 0
+        let is_last = cend == active.len()
+
+        let ec_buf = gr.w
+        let gate_refs: Vec<TensorRef> = []
+        let up_refs: Vec<TensorRef> = []
+        let down_refs: Vec<TensorRef> = []
+        if std.mem.take(mut gr.moe_cache) is .Some(ec) {
+            try {
+                let slots = ec.ensure_batch(li, ly, chunk_eids)?
+                ec_buf = ec.buf
+                for j in 0u64..slots.len() {
+                    let s = slots[j]
+                    gate_refs.push(ec.gate_ref(ly, s))
+                    up_refs.push(ec.up_ref(ly, s))
+                    down_refs.push(ec.down_ref(ly, s))
+                }
+                gr.moe_cache = .Some(move ec)
+            } catch {
+                err => {
+                    gr.moe_cache = .Some(move ec)
+                    fail err
+                }
+            }
+        } else {
+            fail GpuError { message: "moe: missing expert cache" }
+        }
+
+        // Pack all row indices and router weights for this chunk into GPU buffers once.
+        let r_bytes: Vec<u8> = []
+        let w_bytes: Vec<u8> = []
+        let offs: Vec<u64> = []
+        let cnts: Vec<u32> = []
+        for eid in chunk_eids {
+            let ei = eid.to_u64()
+            offs.push(r_bytes.len())
+            let m = by_exp_rows[ei].len().to_u32()
+            cnts.push(m)
+            for j in 0u64..by_exp_rows[ei].len() {
+                r_bytes.push_u32_le(by_exp_rows[ei][j])
+                w_bytes.push_u32_le(by_exp_w[ei][j].to_bits())
+            }
+        }
+        gr.moe_rows.write(0, r_bytes)?
+        gr.moe_weights.write(0, w_bytes)?
+
+        let e = gr.g.begin()?
+        if is_first {
+            mp.enc_zero(e, gr.o, ne)?
+            e.barrier()?
+        }
+        for j in 0u64..chunk_eids.len() {
+            let m = cnts[j]
+            let off_b = offs[j]
+            mp.enc_gather(e, gr.xn, gr.moe_in, at(gr.moe_rows, off_b), c.n_embd, m)?
+            e.barrier()?
+            gr.mm_pre.enc(e, ec_buf, gate_refs[j], at(gr.moe_in, 0), at(gr.gate, 0), m)?
+            gr.mm_pre.enc(e, ec_buf, up_refs[j], at(gr.moe_in, 0), at(gr.up, 0), m)?
+            e.barrier()?
+            gr.ops.enc_swiglu(e, at(gr.gate, 0), at(gr.up, 0), at(gr.act, 0), m * c.n_ff_exp)?
+            e.barrier()?
+            gr.mm_pre.enc(e, ec_buf, down_refs[j], at(gr.act, 0), at(gr.moe_tmp, 0), m)?
+            e.barrier()?
+            mp.enc_scatter_add(e, gr.moe_tmp, gr.o, at(gr.moe_rows, off_b), at(gr.moe_weights, off_b), c.n_embd, m)?
+            e.barrier()?
+        }
+        if is_last {
+            if next_norm_off != 0 {
+                gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, next_norm_off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+            } else {
+                gr.ops.enc_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.x, 0), ne)?
+            }
+            e.barrier()?
+            return e
+        }
+        gr.finish(e)?
+        ci = cend
+    }
+    let e = gr.g.begin()?
+    e
+}
+
+/// Encodes one layer's prefill attention + fused ffn_norm + MoE router.
+priv fn Graph.enc_prefill_attn_router(gr: Graph, e: Enc, li: u64, n: u32, layer_bytes: u64, a: AttnParams, pre: bool) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let s = gr.shape
+    let ly = gr.layers[li]
+    let .Some(mp) = gr.moe_pipes else { fail GpuError { message: "moe: missing pipelines" } }
+    let kv_off = li * layer_bytes
+    gr.mat(e, ly.attn_q, gr.xn, gr.q, n, pre)?
+    gr.mat(e, ly.attn_k, gr.xn, gr.k, n, pre)?
+    gr.mat(e, ly.attn_v, gr.xn, gr.v, n, pre)?
+    e.barrier()?
+    gr.enc_qk_norm(e, ly, n)?
+    gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
+    gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
+        at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim)?
+    e.barrier()?
+    gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
+    e.barrier()?
+    gr.mat(e, ly.attn_output, gr.att, gr.o, n, pre)?
+    e.barrier()?
+    gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    mp.enc_router(e, gr.w, ly.ffn_gate_inp, gr.xn, gr.moe_router, c.n_embd, c.n_experts, n)?
+}
+
+/// Layers `from..to` of one prefill or speculative-verify chunk of `n` tokens starting at `pos0`.
 /// The inputs (tokens, pos, row_base) are already written.
-priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64) needs { GpuSys } fails { GpuError } {
+priv fn Graph.enc_prefill_ex(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64, head: bool, pre: bool) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let s = gr.shape
     let slot_bytes = if gr.kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
@@ -463,9 +747,9 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
     for li in from..to {
         let ly = gr.layers[li]
         let kv_off = li * layer_bytes
-        gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
-        gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
-        gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
+        gr.mat(e, ly.attn_q, gr.xn, gr.q, n, pre)?
+        gr.mat(e, ly.attn_k, gr.xn, gr.k, n, pre)?
+        gr.mat(e, ly.attn_v, gr.xn, gr.v, n, pre)?
         e.barrier()?
         gr.enc_qk_norm(e, ly, n)?
         gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
@@ -474,11 +758,88 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         e.barrier()?
         gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
         e.barrier()?
-        gr.mat(e, ly.attn_output, gr.att, gr.o, n, true)?
+        gr.mat(e, ly.attn_output, gr.att, gr.o, n, pre)?
         e.barrier()?
-        let next_norm = if li + 1 < to { gr.layers[li + 1].attn_norm.off } else { 0u64 }
-        gr.enc_ffn(e, li, n, true, next_norm)?
+        let next_norm = if li + 1 < to {
+            gr.layers[li + 1].attn_norm.off
+        } else if head {
+            gr.output_norm.off
+        } else {
+            0u64
+        }
+        gr.enc_ffn(e, li, n, pre, next_norm)?
     }
+    if head {
+        if from >= to {
+            gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+            e.barrier()?
+        }
+        gr.mat(e, gr.output, gr.xn, gr.logits, n, pre)?
+        e.barrier()?
+        gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
+    }
+}
+
+/// Runs prefill (or speculative verification when `head` is true) for layers `from..to`,
+/// dispatching the single-CB dense path or the fused per-layer MoE hot-cache path.
+priv fn Graph.run_prefill_layers(mut gr: Graph, n: u32, pos0: u32, from: u64, to: u64, head: bool) needs { GpuSys } fails { GpuError } {
+    let pre = !(n == 1 && gr.rows == 1)
+    if !gr.is_moe {
+        let e = gr.g.begin()?
+        gr.enc_prefill_ex(e, n, pos0, from, to, head, pre)?
+        gr.finish(e)?
+        return
+    }
+    let c = gr.config
+    let slot_bytes = if gr.kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
+    let layer_bytes = c.kv_heads.to_u64() * gr.cap_p.to_u64() * slot_bytes
+    let a = AttnParams {
+        prefix_len: pos0 + n, prefix_cap: gr.cap_p, tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: 0, n_parts: 0, scale: 1.0f32 / std.f32.sqrt(c.head_dim.to_f32()), pos0: pos0,
+    }
+    let total_ns: u64 = 0
+    if from < to {
+        let e0 = gr.g.begin()?
+        if from == 0 && gr.has_embed {
+            gr.ops.enc_embed(e0, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
+            e0.barrier()?
+        }
+        gr.ops.enc_rms_norm(e0, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e0.barrier()?
+        gr.enc_prefill_attn_router(e0, from, n, layer_bytes, a, pre)?
+        gr.finish(e0)?
+        total_ns += gr.last_gpu_ns
+
+        for li in from..to {
+            let next_norm = if li + 1 < to {
+                gr.layers[li + 1].attn_norm.off
+            } else if head {
+                gr.output_norm.off
+            } else {
+                0u64
+            }
+            let e = gr.run_moe_ffn_into(li, n, pre, next_norm)?
+            if li + 1 < to {
+                gr.enc_prefill_attn_router(e, li + 1, n, layer_bytes, a, pre)?
+            } else if head {
+                gr.mat(e, gr.output, gr.xn, gr.logits, n, pre)?
+                e.barrier()?
+                gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
+            }
+            gr.finish(e)?
+            total_ns += gr.last_gpu_ns
+        }
+    } else if head {
+        let e = gr.g.begin()?
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        gr.mat(e, gr.output, gr.xn, gr.logits, n, pre)?
+        e.barrier()?
+        gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
+        gr.finish(e)?
+        total_ns += gr.last_gpu_ns
+    }
+    gr.last_gpu_ns = total_ns
 }
 
 /// Fails unless every id is inside the model's vocabulary, since the embedding kernel reads
@@ -520,9 +881,7 @@ pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuE
         let n = (end - i).to_u32()
         let pos0 = gr.prefix_len
         gr.put_prefill(tokens[i..end], pos0)?
-        let e = gr.g.begin()?
-        gr.enc_prefill(e, n, pos0, 0, gr.layers.len())?
-        gr.finish(e)?
+        gr.run_prefill_layers(n, pos0, 0, gr.layers.len(), false)?
         if gr.peers.len() > 0 {
             let x_bytes: Vec<u8> = Vec.filled(n.to_u64() * ne * 4, 0u8)
             gr.x.read(0, mut x_bytes)?
@@ -553,9 +912,7 @@ pub fn Graph.prefill_stage(mut gr: Graph, hidden_f16: [u8], pos0: u32, n: u32) -
     let x_f32 = f16_to_f32_bytes(hidden_f16)?
     gr.x.write(0, x_f32)?
     gr.put_prefill_meta(pos0, n)?
-    let e = gr.g.begin()?
-    gr.enc_prefill(e, n, pos0, 0, gr.layers.len())?
-    gr.finish(e)?
+    gr.run_prefill_layers(n, pos0, 0, gr.layers.len(), false)?
     gr.prefix_len = pos0 + n
     if gr.has_head {
         return []
@@ -563,6 +920,74 @@ pub fn Graph.prefill_stage(mut gr: Graph, hidden_f16: [u8], pos0: u32, n: u32) -
     let out_f32: Vec<u8> = Vec.filled(n.to_u64() * ne * 4, 0u8)
     gr.x.read(0, mut out_f32)?
     f32_to_f16_bytes(out_f32)?
+}
+
+/// Speculative verification forward pass: evaluates `1..16` tokens causally into the shared KV
+/// cache across all stages in one round-trip and returns the greedy argmax token for each row.
+pub fn Graph.verify_prefill(mut gr: Graph, tokens: [u32]) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let n64 = tokens.len()
+    if n64 == 0 || n64 > 16 {
+        fail GpuError { message: "verify_prefill takes 1 to 16 tokens, got $n64" }
+    }
+    let n = n64.to_u32()
+    let pos0 = gr.prefix_len
+    if pos0.to_u64() + n64 > gr.cap_p.to_u64() {
+        fail GpuError { message: "verify_prefill of $n tokens overflows shared cache ($pos0 of ${gr.cap_p})" }
+    }
+    gr.put_prefill(tokens, pos0)?
+    let local_head = gr.peers.len() == 0 && gr.has_head
+    gr.run_prefill_layers(n, pos0, 0, gr.layers.len(), local_head)?
+
+    if gr.peers.len() == 0 {
+        gr.prefix_len = pos0 + n
+        gr.io.clear()
+        for _i in 0u32..n { gr.io.push_u32_le(0) }
+        gr.argmax.read(0, mut gr.io)?
+        return [std.bytes.load_u32_le(gr.io, i.to_u64() * 4) for i in 0u32..n]
+    }
+
+    let ne = gr.config.n_embd.to_u64()
+    let x_bytes: Vec<u8> = Vec.filled(n64 * ne * 4, 0u8)
+    gr.x.read(0, mut x_bytes)?
+    let wire = f32_to_f16_bytes(x_bytes)?
+    for pi in 0u64..gr.peers.len() {
+        wire = gr.peers[pi].verify(pos0, n, wire)?
+    }
+    gr.prefix_len = pos0 + n
+    let arg_bytes = n64 * 4
+    if wire.len() < arg_bytes {
+        fail GpuError { message: "fabric verify returned short payload (${wire.len()} < $arg_bytes)" }
+    }
+    [std.bytes.load_u32_le(wire, i * 4) for i in 0u64..n64]
+}
+
+/// Worker stage speculative verification: runs local layers causally into shared KV and returns
+/// either FP16 hidden states (intermediate stage) or `n` argmax u32 token IDs (final stage).
+pub fn Graph.verify_stage(mut gr: Graph, hidden_f16: [u8], pos0: u32, n: u32) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    if n == 0 || n > 16 {
+        fail GpuError { message: "verify_stage: bad token count $n" }
+    }
+    if pos0.to_u64() + n.to_u64() > gr.cap_p.to_u64() {
+        fail GpuError { message: "verify_stage overflows shared cache ($pos0 + $n > ${gr.cap_p})" }
+    }
+    let ne = gr.config.n_embd.to_u64()
+    let expected_f16 = n.to_u64() * ne * 2
+    if hidden_f16.len() != expected_f16 {
+        fail GpuError { message: "verify_stage: expected $expected_f16 f16 bytes, got ${hidden_f16.len()}" }
+    }
+    let x_f32 = f16_to_f32_bytes(hidden_f16)?
+    gr.x.write(0, x_f32)?
+    gr.put_prefill_meta(pos0, n)?
+    gr.run_prefill_layers(n, pos0, 0, gr.layers.len(), gr.has_head)?
+    gr.prefix_len = pos0 + n
+    if !gr.has_head {
+        let out_f32: Vec<u8> = Vec.filled(n.to_u64() * ne * 4, 0u8)
+        gr.x.read(0, mut out_f32)?
+        return f32_to_f16_bytes(out_f32)?
+    }
+    let out: Vec<u8> = Vec.filled(n.to_u64() * 4, 0u8)
+    gr.argmax.read(0, mut out)?
+    out
 }
 
 /// Keeps the first `n` tokens of the local shared cache.
@@ -791,6 +1216,100 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
     }
 }
 
+/// Encodes one layer's decode attention + fused ffn_norm + MoE router.
+priv fn Graph.enc_decode_attn_router(gr: Graph, e: Enc, li: u64, n: u32, shared_layer: u64, tail_layer: u64, a: AttnParams) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let s = gr.shape
+    let ly = gr.layers[li]
+    let .Some(mp) = gr.moe_pipes else { fail GpuError { message: "moe: missing pipelines" } }
+    let sh = li * shared_layer
+    let tl = li * tail_layer
+    gr.mat(e, ly.attn_q, gr.xn, gr.q, n, false)?
+    gr.mat(e, ly.attn_k, gr.xn, gr.k, n, false)?
+    gr.mat(e, ly.attn_v, gr.xn, gr.v, n, false)?
+    e.barrier()?
+    gr.enc_qk_norm(e, ly, n)?
+    gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
+    gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k, tl), at(gr.tail_v, tl),
+        at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim)?
+    e.barrier()?
+    gr.attn.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0))?
+    gr.tail.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, tl), at(gr.tail_v, tl), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
+    e.barrier()?
+    gr.attn.enc_merge(e, s, a, at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.att, 0))?
+    e.barrier()?
+    gr.mat(e, ly.attn_output, gr.att, gr.o, n, false)?
+    e.barrier()?
+    gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    mp.enc_router(e, gr.w, ly.ffn_gate_inp, gr.xn, gr.moe_router, c.n_embd, c.n_experts, n)?
+}
+
+/// Runs decode layers `from..to` for `gr.rows` rows, dispatching single-CB dense or fused MoE.
+priv fn Graph.run_decode_layers(mut gr: Graph, from: u64, to: u64, head: bool) needs { GpuSys } fails { GpuError } {
+    if !gr.is_moe {
+        let e = gr.g.begin()?
+        gr.enc_decode(e, from, to, head)?
+        gr.finish(e)?
+        return
+    }
+    let c = gr.config
+    let n = gr.rows
+    let slot_bytes = if gr.kv_q8 { c.head_dim.to_u64() + 4 } else { c.head_dim.to_u64() * 2 }
+    let shared_layer = c.kv_heads.to_u64() * gr.cap_p.to_u64() * slot_bytes
+    let tail_layer = c.kv_heads.to_u64() * gr.cap_t.to_u64() * slot_bytes
+    let parts = (gr.prefix_len + PREFIX_CHUNK - 1) / PREFIX_CHUNK
+    let a = AttnParams {
+        prefix_len: gr.prefix_len, prefix_cap: gr.cap_p, tail_cap: gr.cap_t,
+        agent_stride: gr.layers.len().to_u32() * c.kv_heads * gr.cap_t * c.head_dim,
+        n_prefix_parts: parts, n_parts: parts + 1,
+        scale: 1.0f32 / std.f32.sqrt(c.head_dim.to_f32()), pos0: 0,
+    }
+    let total_ns: u64 = 0
+    if from < to {
+        let e0 = gr.g.begin()?
+        if from == 0 && gr.has_embed {
+            gr.ops.enc_embed(e0, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
+            e0.barrier()?
+        }
+        gr.ops.enc_rms_norm(e0, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e0.barrier()?
+        gr.enc_decode_attn_router(e0, from, n, shared_layer, tail_layer, a)?
+        gr.finish(e0)?
+        total_ns += gr.last_gpu_ns
+
+        for li in from..to {
+            let next_norm = if li + 1 < to {
+                gr.layers[li + 1].attn_norm.off
+            } else if head {
+                gr.output_norm.off
+            } else {
+                0u64
+            }
+            let e = gr.run_moe_ffn_into(li, n, false, next_norm)?
+            if li + 1 < to {
+                gr.enc_decode_attn_router(e, li + 1, n, shared_layer, tail_layer, a)?
+            } else if head {
+                gr.mat(e, gr.output, gr.xn, gr.logits, n, false)?
+                e.barrier()?
+                gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
+            }
+            gr.finish(e)?
+            total_ns += gr.last_gpu_ns
+        }
+    } else if head {
+        let e = gr.g.begin()?
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        gr.mat(e, gr.output, gr.xn, gr.logits, n, false)?
+        e.barrier()?
+        gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
+        gr.finish(e)?
+        total_ns += gr.last_gpu_ns
+    }
+    gr.last_gpu_ns = total_ns
+}
+
 /// One decode step for `n_rows` rows, optionally fetching remote logits only for rows set in
 /// `want_logits_mask` when running across a multi-node pipeline.
 pub fn Graph.decode_step_masked(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], n_rows: u32, want_logits_mask: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
@@ -798,9 +1317,7 @@ pub fn Graph.decode_step_masked(mut gr: Graph, tokens: [u32], positions: [u32], 
         return gr.decode_step(tokens, positions, tail_lens, n_rows)?
     }
     gr.put_decode(tokens, positions, tail_lens, n_rows)?
-    let e = gr.g.begin()?
-    gr.enc_decode(e, 0, gr.layers.len(), false)?
-    gr.finish(e)?
+    gr.run_decode_layers(0, gr.layers.len(), false)?
 
     let ne = gr.config.n_embd.to_u64()
     let x_bytes: Vec<u8> = Vec.filled(n_rows.to_u64() * ne * 4, 0u8)
@@ -850,9 +1367,7 @@ pub fn Graph.decode_stage(mut gr: Graph, hidden_f16: [u8], positions: [u32], tai
     let x_f32 = f16_to_f32_bytes(hidden_f16)?
     gr.x.write(0, x_f32)?
     gr.put_decode_meta(positions, tail_lens, n_rows)?
-    let e = gr.g.begin()?
-    gr.enc_decode(e, 0, gr.layers.len(), gr.has_head)?
-    gr.finish(e)?
+    gr.run_decode_layers(0, gr.layers.len(), gr.has_head)?
 
     if !gr.has_head {
         let out_f32: Vec<u8> = Vec.filled(nr * ne * 4, 0u8)
@@ -879,9 +1394,7 @@ pub fn Graph.decode_stage(mut gr: Graph, hidden_f16: [u8], positions: [u32], tai
 /// already counts that token (`tail_lens[i]`, PLAN.md 4.3). Returns the argmax token of each row.
 pub fn Graph.decode_step(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], n_rows: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
     gr.put_decode(tokens, positions, tail_lens, n_rows)?
-    let e = gr.g.begin()?
-    gr.enc_decode(e, 0, gr.layers.len(), true)?
-    gr.finish(e)?
+    gr.run_decode_layers(0, gr.layers.len(), true)?
     gr.io.clear()
     for _i in 0u32..n_rows { gr.io.push_u32_le(0) }
     gr.argmax.read(0, mut gr.io)?
@@ -951,26 +1464,18 @@ pub fn Graph.debug_forward(mut gr: Graph, tokens: [u32]) -> DebugOut needs { Gpu
         let cn = (end - i).to_u32()
         let pos0 = gr.prefix_len
         gr.put_prefill(tokens[i..end], pos0)?
-        let e = gr.g.begin()?
-        gr.enc_prefill(e, cn, pos0, 0, 1)?
-        gr.finish(e)?
+        gr.run_prefill_layers(cn, pos0, 0, 1, false)?
         for x in read_f32(gr.x, 0, cn.to_u64() * ne)? { layer0.push(x) }
-        let e2 = gr.g.begin()?
-        gr.enc_prefill(e2, cn, pos0, 1, nl)?
-        gr.finish(e2)?
+        gr.run_prefill_layers(cn, pos0, 1, nl, false)?
         gr.prefix_len += cn
         i = end
     }
     // The last token through the decode step, also split after layer 0.
     let pos = gr.prefix_len
     gr.put_decode([tokens[n - 1]], [pos], [1u32], 1)?
-    let e = gr.g.begin()?
-    gr.enc_decode(e, 0, 1, false)?
-    gr.finish(e)?
+    gr.run_decode_layers(0, 1, false)?
     for x in read_f32(gr.x, 0, ne)? { layer0.push(x) }
-    let e2 = gr.g.begin()?
-    gr.enc_decode(e2, 1, nl, true)?
-    gr.finish(e2)?
+    gr.run_decode_layers(1, nl, true)?
     let logits = read_f32(gr.logits, 0, c.n_vocab.to_u64())?
     DebugOut { layer0: layer0, logits: logits }
 }

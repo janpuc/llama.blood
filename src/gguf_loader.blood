@@ -93,6 +93,28 @@ priv fn need_vector(index: Map<str, u64>, refs: [TensorRef], name: str, want_in:
     t
 }
 
+priv fn need_f32_matrix(index: Map<str, u64>, refs: [TensorRef], name: str, want_in: u32, want_out: u32) -> TensorRef fails { GpuError } {
+    let t = need_tensor(index, refs, name)?
+    if !vector_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name, want F32" }
+    }
+    if t.n_in != want_in || t.n_out != want_out {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}] for $name, want [$want_in, $want_out]" }
+    }
+    t
+}
+
+priv fn need_expert_tensor(exp_map: Map<str, ExpertTensorRef>, name: str, want_in: u32, want_out: u32, want_exp: u32) -> ExpertTensorRef fails { GpuError } {
+    let .Some(t) = exp_map.lookup(name) else { fail GpuError { message: "missing MoE expert tensor $name" } }
+    if !weight_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported expert tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name" }
+    }
+    if t.n_in != want_in || t.n_out != want_out || t.n_experts != want_exp {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}, ${t.n_experts}] for $name, want [$want_in, $want_out, $want_exp]" }
+    }
+    t
+}
+
 /// True when the header asks for RoPE scaling, so a missing `rope_freqs.weight` would give wrong
 /// rotations. The Llama 3.1 and 3.2 files we know carry no scaling key, only the tensor. Their mark
 /// is a context longer than the 8,192 tokens of Llama 3 at the same frequency base.
@@ -136,12 +158,17 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let .Some(arch) = gguf.get_str(head, "general.architecture") else {
         fail GpuError { message: "missing GGUF key general.architecture" }
     }
-    if arch != "llama" && arch != "qwen3" { fail GpuError { message: "unsupported architecture $arch, want llama or qwen3" } }
+    if arch != "llama" && arch != "qwen3" && arch != "qwen3moe" {
+        fail GpuError { message: "unsupported architecture $arch, want llama, qwen3, or qwen3moe" }
+    }
+    let is_moe = arch == "qwen3moe"
+    let is_qwen3 = arch == "qwen3" || is_moe
 
     let names: Vec<str> = []
     // Tensor name to its place in `refs`.
     let index: Map<str, u64> = Map.new()
     let refs: Vec<TensorRef> = []
+    let exp_map: Map<str, ExpertTensorRef> = Map.new()
     let starts: Vec<u64> = []
     let ends: Vec<u64> = []
     let it = gguf.TensorIter.new(info)
@@ -153,7 +180,8 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         if t.n_dims == 0 || t.n_dims > 4 {
             fail GpuError { message: "unsupported tensor rank ${t.n_dims} in $name" }
         }
-        if (t.n_dims >= 3 && t.dims[2] != 1) || (t.n_dims >= 4 && t.dims[3] != 1) {
+        let is_exp3d = is_moe && t.n_dims == 3 && t.dims[2] > 1
+        if (!is_exp3d && t.n_dims >= 3 && t.dims[2] != 1) || (t.n_dims >= 4 && t.dims[3] != 1) {
             fail GpuError { message: "unexpected higher dimensions in $name" }
         }
         let start = info.data_offset + t.offset
@@ -163,6 +191,21 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         }
         if index.contains(name) { fail GpuError { message: "duplicate tensor $name" } }
         index.insert(name.clone(), names.len())
+        if is_exp3d {
+            let n_exp = t.dims[2]
+            let n_out = t.dims[1]
+            let exp_bytes = t.byte_len / n_exp
+            let row_bytes = (exp_bytes / n_out).to_u32()
+            exp_map.insert(name.clone(), ExpertTensorRef {
+                file_off: start,
+                ggml_type: t.elem_type,
+                n_in: t.dims[0].to_u32(),
+                n_out: n_out.to_u32(),
+                row_bytes: row_bytes,
+                expert_bytes: exp_bytes,
+                n_experts: n_exp.to_u32(),
+            })
+        }
         names.push(name)
         refs.push(to_ref(t, info.data_offset))
         starts.push(start)
@@ -173,11 +216,17 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
 
     let n_layers = need_u32(head, "$arch.block_count")?
     let n_embd = need_u32(head, "$arch.embedding_length")?
-    let n_ff = need_u32(head, "$arch.feed_forward_length")?
+    let n_experts = if is_moe { need_u32(head, "$arch.expert_count")? } else { 0u32 }
+    let n_experts_used = if is_moe { need_u32(head, "$arch.expert_used_count")? } else { 0u32 }
+    let n_ff_exp = if is_moe { need_u32(head, "$arch.expert_feed_forward_length")? } else { 0u32 }
+    let n_ff = if is_moe { gguf.get_u32(head, "$arch.feed_forward_length") ?? n_ff_exp } else { need_u32(head, "$arch.feed_forward_length")? }
     let heads = need_u32(head, "$arch.attention.head_count")?
     let kv_heads = need_u32(head, "$arch.attention.head_count_kv")?
     if heads == 0 || kv_heads == 0 || n_embd == 0 || n_ff == 0 {
         fail GpuError { message: "invalid zero model dimension in GGUF metadata" }
+    }
+    if is_moe && (n_experts == 0 || n_experts_used == 0 || n_experts_used > n_experts || n_ff_exp == 0) {
+        fail GpuError { message: "invalid MoE dimensions (experts=$n_experts, used=$n_experts_used, ff_exp=$n_ff_exp)" }
     }
     if heads % kv_heads != 0 {
         fail GpuError { message: "head count $heads is not a multiple of the KV head count $kv_heads" }
@@ -200,6 +249,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let n_vocab = token_embd.n_out
     let rope_base = need_f32(head, "$arch.rope.freq_base")?
     let none = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
+    let none_exp = empty_expert_ref()
     let rope_freqs = if index.contains("rope_freqs.weight") || needs_rope_freqs(head, arch, rope_base) {
         need_vector(index, refs, "rope_freqs.weight", head_dim / 2)?
     } else { none }
@@ -211,16 +261,20 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         let p = "blk.$l."
         layers.push(Layer {
             attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
-            attn_q_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
-            attn_k_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
+            attn_q_norm: if is_qwen3 { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
+            attn_k_norm: if is_qwen3 { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
             attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
             attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
             attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
             attn_output: need_weight(index, refs, "${p}attn_output.weight", q_dim, n_embd)?,
             ffn_norm: need_vector(index, refs, "${p}ffn_norm.weight", n_embd)?,
-            ffn_gate: need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
-            ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
-            ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
+            ffn_gate: if is_moe { none } else { need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)? },
+            ffn_up: if is_moe { none } else { need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)? },
+            ffn_down: if is_moe { none } else { need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)? },
+            ffn_gate_inp: if is_moe { need_f32_matrix(index, refs, "${p}ffn_gate_inp.weight", n_embd, n_experts)? } else { none },
+            ffn_gate_exps: if is_moe { need_expert_tensor(exp_map, "${p}ffn_gate_exps.weight", n_embd, n_ff_exp, n_experts)? } else { none_exp },
+            ffn_up_exps: if is_moe { need_expert_tensor(exp_map, "${p}ffn_up_exps.weight", n_embd, n_ff_exp, n_experts)? } else { none_exp },
+            ffn_down_exps: if is_moe { need_expert_tensor(exp_map, "${p}ffn_down_exps.weight", n_ff_exp, n_embd, n_experts)? } else { none_exp },
         })
     }
 
@@ -229,7 +283,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     // A file that never adds BOS may leave its ID out (some Qwen3 files do). EOS then fills the unused field.
     let eos = need_u32(head, "tokenizer.ggml.eos_token_id")?
     let config = Config {
-        split_rope: arch == "qwen3",
+        split_rope: is_qwen3,
         layers: n_layers,
         n_embd: n_embd,
         n_ff: n_ff,
@@ -243,6 +297,9 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         norm_eps: need_f32(head, "$arch.attention.layer_norm_rms_epsilon")?,
         data_offset: info.data_offset,
         context_length: gguf.get_u32(head, "$arch.context_length") ?? 0,
+        n_experts: n_experts,
+        n_experts_used: n_experts_used,
+        n_ff_exp: n_ff_exp,
     }
     Meta {
         config: config,

@@ -19,6 +19,12 @@ pub struct Config {
     pub data_offset: u64
     /// Most tokens the model was trained for, or 0 when the file does not say.
     pub context_length: u32
+    /// MoE expert count (0 for dense Llama/Qwen3 models, 128 for Qwen3-30B-A3B).
+    pub n_experts: u32 = 0
+    /// Active experts routed per token (0 for dense, 8 for Qwen3-30B-A3B).
+    pub n_experts_used: u32 = 0
+    /// Per-expert FFN hidden width (0 for dense, 768 for Qwen3-30B-A3B).
+    pub n_ff_exp: u32 = 0
 }
 
 /// Fails when `prompt` tokens plus `n` new ones do not fit the model's context. A file without a
@@ -31,8 +37,26 @@ pub fn Config.check_context(c: Config, prompt: u64, n: u32) -> () fails { GpuErr
     }
 }
 
+/// Reference to a 3D packed MoE expert tensor (`[n_in, n_out, n_experts]`) in the GGUF file.
+/// Expert `e` starts at `file_off + e * expert_bytes`.
+@derive(Copy)
+pub struct ExpertTensorRef {
+    pub file_off: u64
+    pub ggml_type: u32
+    pub n_in: u32
+    pub n_out: u32
+    pub row_bytes: u32
+    pub expert_bytes: u64
+    pub n_experts: u32
+}
+
+pub fn empty_expert_ref() -> ExpertTensorRef {
+    ExpertTensorRef { file_off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0, expert_bytes: 0, n_experts: 0 }
+}
+
 /// The weights of one transformer block. `off` is an absolute byte offset into the model buffer.
-/// An absent tensor has `n_in == 0`: `attn_q_norm` and `attn_k_norm` exist only in Qwen3.
+/// An absent tensor has `n_in == 0`: `attn_q_norm` and `attn_k_norm` exist only in Qwen3, and
+/// `ffn_gate_inp` / `ffn_*_exps` exist only in Qwen3-MoE.
 @derive(Copy)
 pub struct Layer {
     pub attn_norm: TensorRef
@@ -46,6 +70,10 @@ pub struct Layer {
     pub ffn_gate: TensorRef
     pub ffn_up: TensorRef
     pub ffn_down: TensorRef
+    pub ffn_gate_inp: TensorRef
+    pub ffn_gate_exps: ExpertTensorRef
+    pub ffn_up_exps: ExpertTensorRef
+    pub ffn_down_exps: ExpertTensorRef
 }
 
 /// `output` is `token_embd` when the file has no `output.weight`. `rope_freqs` is absent (`n_in == 0`)
@@ -86,11 +114,12 @@ pub struct Model {
     pub names: Vec<str>
     pub refs: Vec<TensorRef>
     pub shard: Option<ShardPlan>
+    pub path: str = ""
 }
 
 pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError } {
     let file_len: u64 = 0
-    let buf = g.map_file(path, mut file_len)?
+    let buf = g.map_file(path.clone(), mut file_len)?
     let head = read_head(buf, file_len)?
     let meta = parse_meta(head, file_len)?
     let head_bytes = head.len()
@@ -104,6 +133,7 @@ pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError 
         names: meta.names,
         refs: meta.refs,
         shard: .None,
+        path: path.clone(),
     }
 }
 
@@ -137,7 +167,7 @@ pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> 
     if layer_start >= end || end > c.layers {
         fail GpuError { message: "invalid shard layer range [$layer_start, $end) for model with ${c.layers} layers" }
     }
-    if layer_start == 0 && end == c.layers {
+    if layer_start == 0 && end == c.layers && c.n_experts == 0 {
         return Model.open(g, path)?
     }
 
@@ -170,6 +200,10 @@ pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> 
             ffn_gate: shard_add_ref(ly.ffn_gate, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
             ffn_up: shard_add_ref(ly.ffn_up, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
             ffn_down: shard_add_ref(ly.ffn_down, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            ffn_gate_inp: shard_add_ref(ly.ffn_gate_inp, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
+            ffn_gate_exps: ly.ffn_gate_exps,
+            ffn_up_exps: ly.ffn_up_exps,
+            ffn_down_exps: ly.ffn_down_exps,
         })
     }
 
@@ -181,7 +215,7 @@ pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> 
     } else { none }
 
     let total_bytes = (cur + 255u64) & ~255u64
-    let buf = g.load_file_slices(path, src_offs, dst_offs, lens, total_bytes)?
+    let buf = g.load_file_slices(path.clone(), src_offs, dst_offs, lens, total_bytes)?
     let head_bytes = head.len()
     Model {
         config: c,
@@ -206,6 +240,7 @@ pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> 
             lens: lens,
             total_bytes: total_bytes,
         }),
+        path: path.clone(),
     }
 }
 

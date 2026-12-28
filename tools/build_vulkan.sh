@@ -51,7 +51,7 @@ do
     compile_one "mul_mm_pre_${fname}"     matmul_pre.comp "-D${fdef}"
 done
 
-# Attention kernels (31)
+# Attention kernels (37)
 compile_one attn_merge attn.comp -DOP_ATTN_MERGE
 for rd in "2 128" "3 64" "3 128" "4 64" "4 128"; do
     read -r r d <<< "$rd"
@@ -62,6 +62,20 @@ for rd in "2 128" "3 64" "3 128" "4 64" "4 128"; do
     compile_one "attn_tail_b16_r${r}_d${d}"   attn.comp -DOP_ATTN_TAIL    -DB_VAL=16 "-DR_VAL=${r}" "-DD_VAL=${d}"
     compile_one "attn_prefill_r${r}_d${d}"    attn.comp -DOP_ATTN_PREFILL            "-DR_VAL=${r}" "-DD_VAL=${d}"
 done
+# Qwen3-MoE (30B-A3B: 32 heads / 4 kv_heads => R=8, D=128; B=4 keeps LDS at 16 KB)
+compile_one "attn_prefix_b1_r8_d128"  attn.comp -DOP_ATTN_PREFIX  -DB_VAL=1 -DR_VAL=8 -DD_VAL=128
+compile_one "attn_prefix_b4_r8_d128"  attn.comp -DOP_ATTN_PREFIX  -DB_VAL=4 -DR_VAL=8 -DD_VAL=128
+compile_one "attn_tail_b1_r8_d128"    attn.comp -DOP_ATTN_TAIL    -DB_VAL=1 -DR_VAL=8 -DD_VAL=128
+compile_one "attn_tail_b8_r8_d128"    attn.comp -DOP_ATTN_TAIL    -DB_VAL=8 -DR_VAL=8 -DD_VAL=128
+compile_one "attn_tail_b16_r8_d128"   attn.comp -DOP_ATTN_TAIL    -DB_VAL=16 -DR_VAL=8 -DD_VAL=128
+compile_one "attn_prefill_r8_d128"    attn.comp -DOP_ATTN_PREFILL           -DR_VAL=8 -DD_VAL=128
+
+# MoE kernels (5)
+compile_one moe_router_f32       moe.comp -DOP_MOE_ROUTER_F32
+compile_one moe_reduce_k         moe.comp -DOP_MOE_REDUCE_K
+compile_one moe_gather_rows      moe.comp -DOP_MOE_GATHER_ROWS
+compile_one moe_scatter_add_rows moe.comp -DOP_MOE_SCATTER_ADD_ROWS
+compile_one moe_zero             moe.comp -DOP_MOE_ZERO
 
 # BERT / XLM-RoBERTa encoder kernels (9)
 compile_one bert_embed_add       bert.comp -DOP_BERT_EMBED_ADD

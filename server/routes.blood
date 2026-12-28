@@ -81,7 +81,12 @@ priv fn maybe_sleep(mut en: Engine, now_s: i64) needs { bcpp.GpuSys, std.sys.Std
     }
     if en.sleep_idle_s > 0 && !en.gr.sleeping && en.last_active_s > 0 && now_s - en.last_active_s >= en.sleep_idle_s.to_i64() {
         en.gr.sleep()
+        if std.mem.take(mut en.draft) is .Some(dgr) {
+            dgr.sleep_local()
+            en.draft = .Some(move dgr)
+        }
         en.shared.clear()
+        en.draft_shared.clear()
         std.sys.Stdio.eprintln("llama-blood-server: ${en.host.model} sleeping after ${en.sleep_idle_s}s idle")
     }
 }
@@ -100,7 +105,14 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
         }
         R_METRICS => {
             maybe_sleep(mut en, created)
-            http.Response.text(200, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing ${en.count(Phase.Running)}\n# TYPE llamacpp:requests_deferred gauge\nllamacpp:requests_deferred ${en.count(Phase.Waiting)}\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total ${en.steps}\n").with_content_type("text/plain; version=0.0.4")
+            let (moe_hits, moe_misses) = en.gr.moe_stats()
+            let extra = if en.gr.is_moe {
+                "# TYPE llamacpp:moe_cache_hits_total counter\nllamacpp:moe_cache_hits_total $moe_hits\n# TYPE llamacpp:moe_cache_misses_total counter\nllamacpp:moe_cache_misses_total $moe_misses\n"
+            } else { "" }
+            let spec_m = if en.draft is .Some(_) {
+                "# TYPE llamacpp:speculative_drafted_total counter\nllamacpp:speculative_drafted_total ${en.spec_drafted}\n# TYPE llamacpp:speculative_accepted_total counter\nllamacpp:speculative_accepted_total ${en.spec_accepted}\n"
+            } else { "" }
+            http.Response.text(200, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing ${en.count(Phase.Running)}\n# TYPE llamacpp:requests_deferred gauge\nllamacpp:requests_deferred ${en.count(Phase.Waiting)}\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total ${en.steps}\n$extra$spec_m").with_content_type("text/plain; version=0.0.4")
         }
         R_MODELS => {
             maybe_sleep(mut en, created)
