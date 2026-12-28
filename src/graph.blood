@@ -649,7 +649,11 @@ pub fn Graph.open_row_sizes(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     let top = gr.rows
     gr.sizes.clear()
     for r in [1u32, 8, 16] {
-        if r <= top { gr.sizes.push(open_row_pipes(gr.g, gr.config, r, gr.kv_q8)?) }
+        if r == top {
+            gr.sizes.push(RowPipes { shape: gr.shape, ops: gr.ops, attn: gr.attn, tail: gr.tail, mm: gr.mm })
+        } else if r < top {
+            gr.sizes.push(open_row_pipes(gr.g, gr.config, r, gr.kv_q8)?)
+        }
     }
 }
 

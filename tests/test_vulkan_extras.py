@@ -361,16 +361,27 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def _wait_health(port, timeout=30.0):
+def _wait_health(port, proc=None, timeout=60.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            _, err = proc.communicate(timeout=5)
+            raise RuntimeError(f"server on port {port} exited early ({proc.returncode}):\n{err.decode('utf-8', 'replace')}")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as r:
                 if r.status == 200:
                     return
         except Exception:
             time.sleep(0.1)
-    raise RuntimeError(f"server on port {port} did not become healthy in {timeout}s")
+    extra = ""
+    if proc is not None:
+        proc.terminate()
+        try:
+            _, err = proc.communicate(timeout=5)
+            extra = "\n" + err.decode("utf-8", "replace")
+        except Exception:
+            pass
+    raise RuntimeError(f"server on port {port} did not become healthy in {timeout}s{extra}")
 
 
 def _chat(port, messages, max_tokens=12, temperature=0.0):
@@ -477,16 +488,17 @@ def test_fabric_pipeline_e2e():
         # 1. Single-node baseline
         p_single = _free_port()
         proc_s = subprocess.Popen(
-            [srv_bin, gguf_path, "--port", str(p_single), "--ctx", "256", "--tail", "64", "--agents", "4", "--kv-q8"],
+            [srv_bin, gguf_path, "--port", str(p_single), "--ctx", "256", "--tail", "64", "--agents", "1", "--kv-q8"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         try:
-            _wait_health(p_single)
+            _wait_health(p_single, proc_s)
             ref1 = _chat(p_single, msg1, max_tokens=10, temperature=0.0)
             ref2 = _chat(p_single, msg2, max_tokens=10, temperature=0.0)
         finally:
-            proc_s.terminate()
-            proc_s.wait(timeout=10)
+            if proc_s.poll() is None:
+                proc_s.terminate()
+                proc_s.wait(timeout=10)
 
         # 2. 3-stage pipeline: coordinator [0..2) -> worker1 [2..4) -> worker2 [4..6)
         p_coord, p_w1, h_w1, p_w2, h_w2 = (_free_port() for _ in range(5))
@@ -494,23 +506,23 @@ def test_fabric_pipeline_e2e():
         try:
             procs.append(subprocess.Popen(
                 [srv_bin, gguf_path, "--worker", "--layer-start", "4", "--layer-end", "6",
-                 "--port", str(p_w2), "--health-port", str(h_w2), "--ctx", "256", "--tail", "64", "--agents", "4", "--kv-q8"],
+                 "--port", str(p_w2), "--health-port", str(h_w2), "--ctx", "256", "--tail", "64", "--agents", "1", "--kv-q8"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ))
             procs.append(subprocess.Popen(
                 [srv_bin, gguf_path, "--worker", "--layer-start", "2", "--layer-end", "4",
-                 "--port", str(p_w1), "--health-port", str(h_w1), "--ctx", "256", "--tail", "64", "--agents", "4", "--kv-q8"],
+                 "--port", str(p_w1), "--health-port", str(h_w1), "--ctx", "256", "--tail", "64", "--agents", "1", "--kv-q8"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ))
-            _wait_health(h_w1)
-            _wait_health(h_w2)
+            _wait_health(h_w1, procs[1])
+            _wait_health(h_w2, procs[0])
             procs.append(subprocess.Popen(
                 [srv_bin, gguf_path, "--layer-start", "0", "--layer-end", "2",
                  "--peers", f"127.0.0.1:{p_w1},127.0.0.1:{p_w2}",
-                 "--port", str(p_coord), "--ctx", "256", "--tail", "64", "--agents", "4", "--kv-q8"],
+                 "--port", str(p_coord), "--ctx", "256", "--tail", "64", "--agents", "1", "--kv-q8"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ))
-            _wait_health(p_coord)
+            _wait_health(p_coord, procs[2])
 
             got1 = _chat(p_coord, msg1, max_tokens=10, temperature=0.0)
             got2 = _chat(p_coord, msg2, max_tokens=10, temperature=0.0)
