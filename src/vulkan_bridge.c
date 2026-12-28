@@ -652,7 +652,6 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 5: return (uint64_t)getpagesize();
         case 6: return 4;  // Vulkan r1 matmul_dec OUT_TILE
         case 7: return 32; // Vulkan matmul_pre PRE_R / PRE_O
-        case 8: return 64; // Vulkan matmul_pre PRE_THREADS (1 wave64)
         default: return 0;
     }
 }
@@ -1187,7 +1186,7 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
                               uint32_t *req_tx, uint32_t *req_ty, uint32_t *req_tz) {
     *req_ty = 1; *req_tz = 1;
     *secondary_u = 255;
-    if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 64; return 1; }
+    if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
     if (strncmp(s, "mul_mm_dec_", 11) == 0) {
         *words_mask = 1u << 3; *primary_u = 3;
         size_t len = strlen(s);

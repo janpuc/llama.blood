@@ -372,8 +372,6 @@ pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails {
             // The bindings and the group size of MatmulPrePipes.enc.
             let tinfo = g.info(7u32).to_u32()
             let tile = if tinfo > 0 { tinfo } else { 64u32 }
-            let thinfo = g.info(8u32).to_u32()
-            let threads = if thinfo > 0 { thinfo } else { 256u32 }
             let p = g.pipeline("mul_mm_pre_q4_0", s.consts())?
             let e = g.begin()?
             e.pipe(p)?
@@ -381,7 +379,7 @@ pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails {
             e.buf(1, x.buf, x.off)?
             e.buf(2, out.buf, out.off)?
             e.params(3, [t.n_in, t.n_out, n, t.row_bytes])?
-            e.dispatch([(t.n_out + tile - 1) / tile, (n + tile - 1) / tile, 1u32], [threads, 1u32, 1u32])?
+            e.dispatch([(t.n_out + tile - 1) / tile, (n + tile - 1) / tile, 1u32], [256u32, 1u32, 1u32])?
             finish(e)?
         }
         "embed" => {
