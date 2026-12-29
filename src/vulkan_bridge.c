@@ -1171,6 +1171,7 @@ int32_t bc_load_host_slices(uint64_t dev, const uint8_t *path, size_t path_len,
             }
             done += (uint64_t)n;
         }
+        (void)posix_fadvise(fd, (off_t)src_offs[i], (off_t)lens[i], POSIX_FADV_DONTNEED);
     }
     close(fd);
 
