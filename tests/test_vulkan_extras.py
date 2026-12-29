@@ -888,7 +888,7 @@ def test_extra_quants():
     for t, (name, bsize, per) in extra_types.items():
         for kernel, n_in, n_out, n_rows in [
             ("mul_mm_dec", 512, 128, 1),
-            ("mul_mm_dec", 768, 132, 8),
+            ("mul_mm_dec", 768, 144, 8),
             ("mul_mm_pre", 512, 128, 17),
         ]:
             weight = _make_quant_weight(rng, t, n_in, n_out)
