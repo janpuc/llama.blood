@@ -849,6 +849,33 @@ def test_speculative_decoding_e2e():
                         pr.kill()
 
 
+def _rand_halves(r, n, scale):
+    v = r.uniform(0.2, 1.0, n) * scale * r.choice([-1, 1], n)
+    return v.astype("<f2").view(np.uint8).reshape(n, 2)
+
+
+def _make_quant_weight(r, t, n_in, n_out):
+    """Generates valid random block bytes [n_out, row_bytes] for any supported GGML K-quant/IQ4_XS."""
+    # (block_bytes, elems_per_block)
+    specs = {10: (84, 256), 11: (110, 256), 12: (144, 256), 13: (176, 256), 14: (210, 256), 23: (136, 256)}
+    bsize, per = specs[t]
+    n = (n_in // per) * n_out
+    b = r.integers(0, 256, (n, bsize), dtype=np.uint8)
+    if t == 10:  # Q2_K: d at 80..82, dmin at 82..84
+        b[:, 80:82] = _rand_halves(r, n, 3e-3)
+        b[:, 82:84] = _rand_halves(r, n, 3e-3)
+    elif t == 11:  # Q3_K: d at 108..110
+        b[:, 108:110] = _rand_halves(r, n, 3e-4)
+    elif t in (12, 13):  # Q4_K / Q5_K: d at 0..2, dmin at 2..4
+        b[:, 0:2] = _rand_halves(r, n, 3e-4)
+        b[:, 2:4] = _rand_halves(r, n, 3e-4)
+    elif t == 14:  # Q6_K: d at 208..210
+        b[:, 208:210] = _rand_halves(r, n, 3e-4)
+    elif t == 23:  # IQ4_XS: d at 0..2
+        b[:, 0:2] = _rand_halves(r, n, 3e-5)
+    return b.reshape(n_out, -1)
+
+
 def test_extra_quants():
     """Verify Q2_K (10), Q3_K (11), and IQ4_XS (23) decode and prefill Vulkan kernels
     against gguf.quants.dequantize FP64 reference."""
@@ -864,9 +891,7 @@ def test_extra_quants():
             ("mul_mm_dec", 768, 132, 8),
             ("mul_mm_pre", 512, 128, 17),
         ]:
-            # Quantize smooth random FP32 weights using gguf's reference quantizer so scales are well-formed.
-            w_f32 = (rng.standard_normal((n_out, n_in)) * 0.25).astype(np.float32)
-            weight = quants.quantize(w_f32, GGMLQuantizationType(t))
+            weight = _make_quant_weight(rng, t, n_in, n_out)
             w_ref = quants.dequantize(weight, GGMLQuantizationType(t)).astype(np.float64).reshape(n_out, n_in)
             x = rng.standard_normal((n_rows, n_in)).astype("<f4")
             ref = x.astype(np.float64) @ w_ref.T
@@ -941,8 +966,8 @@ def _write_quant_qwen3moe_gguf(path):
         return (1.0 + r.standard_normal((n_len,)) * 0.05).astype(np.float32)
 
     def q_tensor(name, shape, qtype, scale=0.06):
-        arr = (r.standard_normal(shape) * scale).astype(np.float32)
-        q = quants.quantize(arr, qtype)
+        n_exp, n_out, n_in = shape
+        q = _make_quant_weight(r, int(qtype), n_in, n_exp * n_out).reshape(n_exp, n_out, -1)
         w.add_tensor(name, q, raw_dtype=qtype)
 
     w.add_tensor("token_embd.weight", f16((n_vocab, n_embd), 0.15))
