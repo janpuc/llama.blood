@@ -9,6 +9,7 @@ priv const RB_MODELS: u32 = 3
 priv const RB_EMBED: u32 = 4
 priv const RB_RERANK: u32 = 5
 priv const RB_RERANKING: u32 = 6
+priv const RB_SLEEP: u32 = 7
 
 pub struct BertEngine {
     pub model_name: str
@@ -147,6 +148,13 @@ priv fn bert_answer(mut en: BertEngine, meta: http.RequestMeta, req: http.Reques
             bert_maybe_sleep(mut en, created)
             json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.model_name)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
         }
+        RB_SLEEP => {
+            if !en.gr.sleeping {
+                en.gr.sleep()
+                std.sys.Stdio.eprintln("llama-blood-server: ${en.model_name} sleeping via /sleep")
+            }
+            json(200, "{\"is_sleeping\":${en.gr.sleeping}}")
+        }
         RB_EMBED => try {
             en.last_active_s = created
             json(200, handle_embed(mut en, req.body_bytes())?)
@@ -169,6 +177,7 @@ pub layer BertServer(state: std.sync.Shared<std.sync.Mutex<BertEngine>>, access:
         b.add(.Get, "/health", RB_HEALTH)?
         b.add(.Get, "/props", RB_PROPS)?
         b.add(.Get, "/metrics", RB_METRICS)?
+        b.add(.Post, "/sleep", RB_SLEEP)?
         b.add(.Get, "/v1/models", RB_MODELS)?
         b.add(.Post, "/v1/embeddings", RB_EMBED)?
         b.add(.Post, "/v1/rerank", RB_RERANK)?

@@ -8,8 +8,9 @@ priv const R_MESSAGES: u32 = 3
 priv const R_COUNT: u32 = 4
 priv const R_PROPS: u32 = 5
 priv const R_METRICS: u32 = 6
+priv const R_SLEEP: u32 = 7
 /// OPTIONS on each path, from this id up. Every route needs its own id.
-priv const R_PREFLIGHT: u32 = 7
+priv const R_PREFLIGHT: u32 = 8
 priv const PREFLIGHTS: u32 = 4
 
 /// Who may talk to the server.
@@ -42,7 +43,8 @@ pub fn refuse(a: Access, host: Option<str>, origin: Option<str>, post: bool, con
 }
 
 priv fn refuse_request(a: Access, req: http.Request) -> Option<Refused> {
-    refuse(a, req.header("host"), req.header("origin"), req.method() is .Post, req.header("content-type"))
+    let require_json = (req.method() is .Post) && (std.text.from_utf8_slice(req.path()) ?? "") != "/sleep"
+    refuse(a, req.header("host"), req.header("origin"), require_json, req.header("content-type"))
 }
 
 priv fn api_of(route: u32) -> Api { if route == R_MESSAGES || route == R_COUNT { Api.Anthropic } else { Api.OpenAi } }
@@ -119,6 +121,23 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
             maybe_sleep(mut en, created)
             json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
         }
+        R_SLEEP => {
+            if en.count(Phase.Running) > 0 || en.count(Phase.Waiting) > 0 {
+                json(409, "{\"is_sleeping\":false,\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)}}")
+            } else {
+                if !en.gr.sleeping {
+                    en.gr.sleep()
+                    if std.mem.take(mut en.draft) is .Some(dgr) {
+                        dgr.sleep_local()
+                        en.draft = .Some(move dgr)
+                    }
+                    en.shared.clear()
+                    en.draft_shared.clear()
+                    std.sys.Stdio.eprintln("llama-blood-server: ${en.host.model} sleeping via /sleep")
+                }
+                json(200, "{\"is_sleeping\":${en.gr.sleeping}}")
+            }
+        }
         r if r >= R_PREFLIGHT && r < R_PREFLIGHT + PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
         R_CHAT | R_MESSAGES | R_COUNT => try {
             let a = ask(en, route, req.body_bytes())?
@@ -151,6 +170,7 @@ pub layer Server(state: std.sync.Shared<std.sync.Mutex<Engine>>, access: Access,
         b.add(.Get, "/health", R_HEALTH)?
         b.add(.Get, "/props", R_PROPS)?
         b.add(.Get, "/metrics", R_METRICS)?
+        b.add(.Post, "/sleep", R_SLEEP)?
         b.add(.Get, "/v1/models", R_MODELS)?
         b.add(.Post, "/v1/chat/completions", R_CHAT)?
         b.add(.Post, "/v1/messages", R_MESSAGES)?
