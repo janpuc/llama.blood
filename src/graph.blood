@@ -333,7 +333,8 @@ pub fn Graph.moe_cache_summary(gr: Graph) -> str {
         if ec.resident {
             return "resident 1-CB (${ec.res_gtt_layers}L ${ec.res_gtt_bytes / 1_048_576} MiB GTT + ${ec.res_ram_layers}L ${ec.res_ram_bytes / 1_048_576} MiB zero-copy RAM)"
         }
-        return "${ec.n_slots}/${ec.total_exps} slots (${ec.cache_bytes / 1_048_576} MiB GTT, ${ec.slot_stride / 1024} KiB/expert)"
+        let tag = if ec.can_fuse { "fused-stream" } else { "stream" }
+        return "$tag ${ec.n_slots}/${ec.total_exps} slots (${ec.cache_bytes / 1_048_576} MiB GTT, ${ec.slot_stride / 1024} KiB/expert)"
     }
     ""
 }
@@ -579,8 +580,95 @@ priv fn Graph.run_moe_ffn_into(mut gr: Graph, li: u64, n: u32, pre: bool, next_n
     let router_logits = read_f32(gr.moe_router, 0, n.to_u64() * n_exp.to_u64())?
     let (exp_ids, exp_w) = moe_route_topk(router_logits, n, n_exp, k_used)
 
-    // Fast path for single-token decode: parallel gate+up for all K experts, single swiglu,
-    // parallel down for all K experts, then weighted sum reduction in one command buffer.
+    // Fused megakernel fast path for decode (n == 1) and speculative verify (n <= 16) in
+    // streaming mode: collapses 26..384 dispatches per layer down to 2 fused dispatches
+    // (moe_gate_up_swiglu + moe_down_reduce) using a compact per-layer BDA lookup table.
+    let use_fused_stream = false
+    if n <= 16 && n.to_u64() * k_used.to_u64() <= PREFILL_CHUNK.to_u64() {
+        if gr.moe_cache is .Some(ec) {
+            if ec.can_fuse && n.to_u64() * k_used.to_u64() <= ec.n_slots.to_u64() {
+                use_fused_stream = true
+            }
+        }
+    }
+    if use_fused_stream {
+        let uniq: Vec<u32> = []
+        let local_ids: Vec<u32> = []
+        for eid in exp_ids {
+            let found: u64 = std.u64.MAX
+            for u in 0u64..uniq.len() {
+                if uniq[u] == eid { found = u; break }
+            }
+            if found == std.u64.MAX {
+                found = uniq.len()
+                uniq.push(eid)
+            }
+            local_ids.push(found.to_u32())
+        }
+        let g_bdas_buf = gr.w
+        let u_bdas_buf = gr.w
+        let d_bdas_buf = gr.w
+        if std.mem.take(mut gr.moe_cache) is .Some(ec) {
+            try {
+                let slots = ec.ensure_batch(li, ly, uniq)?
+                let base_bda = ec.buf.bda()
+                let gb: Vec<u8> = []
+                let ub: Vec<u8> = []
+                let db: Vec<u8> = []
+                for s in slots {
+                    let sb = base_bda + s.to_u64() * ec.slot_stride
+                    let ga = sb + ec.gate_off
+                    let ua = sb + ec.up_off
+                    let da = sb + ec.down_off
+                    gb.push_u32_le((ga & 0xFFFFFFFFu64).to_u32())
+                    gb.push_u32_le(((ga >> 32u64) & 0xFFFFFFFFu64).to_u32())
+                    ub.push_u32_le((ua & 0xFFFFFFFFu64).to_u32())
+                    ub.push_u32_le(((ua >> 32u64) & 0xFFFFFFFFu64).to_u32())
+                    db.push_u32_le((da & 0xFFFFFFFFu64).to_u32())
+                    db.push_u32_le(((da >> 32u64) & 0xFFFFFFFFu64).to_u32())
+                }
+                ec.gate_bdas.write(0, gb)?
+                ec.up_bdas.write(0, ub)?
+                ec.down_bdas.write(0, db)?
+                g_bdas_buf = ec.gate_bdas
+                u_bdas_buf = ec.up_bdas
+                d_bdas_buf = ec.down_bdas
+                gr.moe_cache = .Some(move ec)
+            } catch {
+                err => {
+                    gr.moe_cache = .Some(move ec)
+                    fail err
+                }
+            }
+        } else {
+            fail GpuError { message: "moe: missing expert cache" }
+        }
+
+        gr.io.clear()
+        for lid in local_ids { gr.io.push_u32_le(lid) }
+        gr.moe_rows.write(0, gr.io)?
+        gr.io.clear()
+        for wv in exp_w { gr.io.push_u32_le(wv.to_bits()) }
+        gr.moe_weights.write(0, gr.io)?
+
+        let ne = n * c.n_embd
+        let e = gr.g.begin()?
+        mp.enc_gate_up_swiglu(e, ly.ffn_gate_exps.ggml_type, at(g_bdas_buf, 0), at(u_bdas_buf, 0),
+            gr.xn, gr.moe_rows, gr.act, c.n_embd, c.n_ff_exp, k_used, n, ly.ffn_gate_exps.row_bytes, ly.ffn_up_exps.row_bytes)?
+        e.barrier()?
+        mp.enc_down_reduce(e, ly.ffn_down_exps.ggml_type, at(d_bdas_buf, 0),
+            gr.act, gr.moe_rows, gr.moe_weights, gr.o, c.n_ff_exp, c.n_embd, k_used, n, ly.ffn_down_exps.row_bytes)?
+        e.barrier()?
+        if next_norm_off != 0 {
+            gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, next_norm_off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        } else {
+            gr.ops.enc_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.x, 0), ne)?
+        }
+        e.barrier()?
+        return e
+    }
+
+    // Fallback single-token decode path when expert format cannot fuse.
     if n == 1 && !pre {
         let slots: Vec<u32> = []
         let ec_buf = gr.w

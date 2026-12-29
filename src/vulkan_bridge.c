@@ -660,6 +660,22 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     return 0;
 }
 
+static uint64_t bc_read_amdgpu_gtt_total(void) {
+    const char *paths[2] = {
+        "/sys/class/drm/card0/device/mem_info_gtt_total",
+        "/sys/class/drm/card1/device/mem_info_gtt_total",
+    };
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        unsigned long long v = 0;
+        int ok = (fscanf(f, "%llu", &v) == 1);
+        fclose(f);
+        if (ok && v > 0) return (uint64_t)v;
+    }
+    return UINT64_MAX;
+}
+
 uint64_t bc_device_info(uint64_t dev, uint32_t what) {
     bc_dev *d = bc_get(dev, BC_DEV);
     if (!d) return 0;
@@ -669,6 +685,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 5: return (uint64_t)getpagesize();
         case 6: return 4;  // Vulkan r1 matmul_dec OUT_TILE
         case 7: return 32; // Vulkan matmul_pre PRE_R / PRE_O
+        case 8: return bc_read_amdgpu_gtt_total();
         default: return 0;
     }
 }
@@ -1160,9 +1177,11 @@ int32_t bc_load_host_slices(uint64_t dev, const uint8_t *path, size_t path_len,
     bc_buf *b = NULL;
     if (bc_try_import_host_map(d, mem, alloc_len, total_bytes, &b) != 0) {
         free(mem);
-        return bc_load_file_slices(dev, path, path_len, src_offs, src_n, dst_offs, dst_n, lens, len_n, total_bytes, out_buf);
+        return bc_fail("VK_EXT_external_memory_host import failed for host expert bank");
     }
     b->is_malloc_host = true;
+    fprintf(stderr, "llama-blood-vk: loaded host-ram %.1f MiB (%zu tensors, zero-copy userptr, mt=%u)\n",
+            (double)total_bytes / 1048576.0, src_n, b->mem_type);
     *out_buf = bc_handle(b);
     return 0;
 }

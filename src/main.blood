@@ -492,7 +492,7 @@ priv fn shard_extract(src: str, dst: str, layer_start: u32, layer_end: u32) need
 }
 
 /// The release version of both binaries.
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.4.1"
 
 priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  open the GPU and check the kernels\n  info MODEL                 print the model config and tensors\n  tokenize MODEL FILE        print the token IDs of a text file\n  generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json]\n  agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]\n  shard-extract SRC DST START END  extract a standalone layer-range shard GGUF\n  -h, --help                 print this text\n  -V, --version              print the version\nSAMPLING:"
 
