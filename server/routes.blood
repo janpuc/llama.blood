@@ -106,10 +106,11 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
         R_METRICS => {
             maybe_sleep(mut en, created)
             let (moe_hits, moe_misses) = en.gr.moe_stats()
+            let moe_res = if en.gr.moe_resident() { 1u32 } else { 0u32 }
             let extra = if en.gr.is_moe {
-                "# TYPE llamacpp:moe_cache_hits_total counter\nllamacpp:moe_cache_hits_total $moe_hits\n# TYPE llamacpp:moe_cache_misses_total counter\nllamacpp:moe_cache_misses_total $moe_misses\n"
+                "# TYPE llamacpp:moe_resident gauge\nllamacpp:moe_resident $moe_res\n# TYPE llamacpp:moe_cache_hits_total counter\nllamacpp:moe_cache_hits_total $moe_hits\n# TYPE llamacpp:moe_cache_misses_total counter\nllamacpp:moe_cache_misses_total $moe_misses\n"
             } else { "" }
-            let spec_m = if en.draft is .Some(_) {
+            let spec_m = if en.draft is .Some(_) || en.spec_pld || en.spec_self_k > 0 {
                 "# TYPE llamacpp:speculative_drafted_total counter\nllamacpp:speculative_drafted_total ${en.spec_drafted}\n# TYPE llamacpp:speculative_accepted_total counter\nllamacpp:speculative_accepted_total ${en.spec_accepted}\n"
             } else { "" }
             http.Response.text(200, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing ${en.count(Phase.Running)}\n# TYPE llamacpp:requests_deferred gauge\nllamacpp:requests_deferred ${en.count(Phase.Waiting)}\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total ${en.steps}\n$extra$spec_m").with_content_type("text/plain; version=0.0.4")

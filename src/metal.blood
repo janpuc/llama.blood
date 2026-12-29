@@ -7,6 +7,8 @@ pub shareable extern service GpuSys {
     priv fn bc_device_info(dev: u64, what: u32) -> u64 = "bc_device_info";
     priv fn bc_map_file(dev: u64, path: [u8], mut out_buf: u64, mut out_file_len: u64) -> i32 = "bc_map_file";
     priv fn bc_load_file_slices(dev: u64, path: [u8], src_offs: [u64], dst_offs: [u64], lens: [u64], total_bytes: u64, mut out_buf: u64) -> i32 = "bc_load_file_slices";
+    priv fn bc_load_host_slices(dev: u64, path: [u8], src_offs: [u64], dst_offs: [u64], lens: [u64], total_bytes: u64, mut out_buf: u64) -> i32 = "bc_load_host_slices";
+    priv fn bc_buffer_bda(buf: u64) -> u64 = "bc_buffer_bda";
     priv fn bc_file_open(path: [u8], mut out_file: u64, mut out_len: u64) -> i32 = "bc_file_open";
     priv fn bc_file_close(handle: u64) = "bc_file_close";
     priv fn bc_file_prefetch(handle: u64, src_offs: [u64], lens: [u64]) -> i32 = "bc_file_prefetch";
@@ -123,6 +125,16 @@ pub fn Gpu.load_file_slices(g: Gpu, path: str, src_offs: [u64], dst_offs: [u64],
     let raw: u64 = 0
     check(GpuSys.bc_load_file_slices(g.dev, path, src_offs, dst_offs, lens, total_bytes, mut raw))?
     Buf { raw: raw }
+}
+
+pub fn Gpu.load_host_slices(g: Gpu, path: str, src_offs: [u64], dst_offs: [u64], lens: [u64], total_bytes: u64) -> Buf needs { GpuSys } fails { GpuError } {
+    let raw: u64 = 0
+    check(GpuSys.bc_load_host_slices(g.dev, path, src_offs, dst_offs, lens, total_bytes, mut raw))?
+    Buf { raw: raw }
+}
+
+pub fn Buf.bda(b: Buf) -> u64 needs { GpuSys } {
+    GpuSys.bc_buffer_bda(b.raw)
 }
 
 pub fn net_listen(host: str, port: u32) -> u64 needs { GpuSys } fails { GpuError } {

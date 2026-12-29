@@ -8,7 +8,11 @@ priv const MM_OUT: u32 = 16
 priv const MM_IN: u32 = 256
 
 @derive(Copy)
-pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32, priv r1_tile: u32 }
+pub struct MatmulPipes {
+    priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe,
+    priv f16: Pipe, priv bf16: Pipe, priv q2_k: Pipe, priv q3_k: Pipe, priv iq4_xs: Pipe,
+    priv rows: u32, priv r1_tile: u32
+}
 
 pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails { GpuError } {
     let r = s.rows
@@ -22,6 +26,9 @@ pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails 
         q8_0: g.pipeline("mul_mm_dec_q8_0_r$r", s.consts())?,
         f16: g.pipeline("mul_mm_dec_f16_r$r", s.consts())?,
         bf16: g.pipeline("mul_mm_dec_bf16_r$r", s.consts())?,
+        q2_k: g.pipeline("mul_mm_dec_q2_K_r$r", s.consts())?,
+        q3_k: g.pipeline("mul_mm_dec_q3_K_r$r", s.consts())?,
+        iq4_xs: g.pipeline("mul_mm_dec_iq4_xs_r$r", s.consts())?,
         rows: r,
         r1_tile: r1_tile,
     }
@@ -36,6 +43,9 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
         8 => p.q8_0
         1 => p.f16
         30 => p.bf16
+        10 => p.q2_k
+        11 => p.q3_k
+        23 => p.iq4_xs
         _ => fail GpuError { message: "unsupported weight type ${t.ggml_type}" }
     }
     if n_rows != p.rows { fail GpuError { message: "matmul built for ${p.rows} rows, got $n_rows" } }

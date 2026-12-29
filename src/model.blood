@@ -161,7 +161,7 @@ pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> 
     }
     let file_len = st.len
     let head = read_head_file(path.clone())?
-    let meta = parse_meta(head, file_len)?
+    let meta = parse_meta_shard(head, file_len, layer_start, layer_end)?
     let c = meta.config
     let end = if layer_end == 0 { c.layers } else { layer_end }
     if layer_start >= end || end > c.layers {
@@ -186,8 +186,8 @@ pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> 
     } else { none }
 
     let local_layers: Vec<Layer> = []
-    for li in layer_start..end {
-        let ly = meta.weights.layers[li.to_u64()]
+    for li in 0u64..meta.weights.layers.len() {
+        let ly = meta.weights.layers[li]
         local_layers.push(Layer {
             attn_norm: shard_add_ref(ly.attn_norm, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),
             attn_q_norm: shard_add_ref(ly.attn_q_norm, mut seen, mut src_offs, mut dst_offs, mut lens, mut cur),

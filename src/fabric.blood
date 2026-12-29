@@ -148,18 +148,30 @@ pub fn FabricPeer.connect(addr: str, retries: u32) -> FabricPeer needs { GpuSys,
     FabricPeer { addr: addr.clone(), fd: fd, info: info }
 }
 
-pub fn FabricPeer.prefill(p: FabricPeer, pos0: u32, n_tokens: u32, hidden_f16: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+pub fn FabricPeer.prefill_send(p: FabricPeer, pos0: u32, n_tokens: u32, hidden_f16: [u8]) needs { GpuSys } fails { GpuError } {
     send_frame(p.fd, FabricHdr { op: OP_PREFILL, n_rows: 0, n_tokens: n_tokens, pos0: pos0, payload_len: 0, aux: 0 }, hidden_f16)?
+}
+
+pub fn FabricPeer.prefill_recv(p: FabricPeer) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let (rh, rb) = recv_frame(p.fd)?
+    check_ok(rh, rb, p.addr.clone())?
+    rb
+}
+
+pub fn FabricPeer.prefill(p: FabricPeer, pos0: u32, n_tokens: u32, hidden_f16: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    p.prefill_send(pos0, n_tokens, hidden_f16)?
+    p.prefill_recv()?
+}
+
+pub fn FabricPeer.verify_k(p: FabricPeer, pos0: u32, n_tokens: u32, k_override: u32, hidden_f16: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    send_frame(p.fd, FabricHdr { op: OP_VERIFY, n_rows: 0, n_tokens: n_tokens, pos0: pos0, payload_len: 0, aux: k_override }, hidden_f16)?
     let (rh, rb) = recv_frame(p.fd)?
     check_ok(rh, rb, p.addr.clone())?
     rb
 }
 
 pub fn FabricPeer.verify(p: FabricPeer, pos0: u32, n_tokens: u32, hidden_f16: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError } {
-    send_frame(p.fd, FabricHdr { op: OP_VERIFY, n_rows: 0, n_tokens: n_tokens, pos0: pos0, payload_len: 0, aux: 0 }, hidden_f16)?
-    let (rh, rb) = recv_frame(p.fd)?
-    check_ok(rh, rb, p.addr.clone())?
-    rb
+    p.verify_k(pos0, n_tokens, 0u32, hidden_f16)?
 }
 
 pub fn FabricPeer.decode(p: FabricPeer, positions: [u32], tail_lens: [u32], n_rows: u32, want_logits_mask: u32, hidden_f16: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError } {
@@ -229,7 +241,7 @@ priv fn serve_worker_conn(mut gr: Graph, cfd: u64) needs { GpuSys } fails { GpuE
                 }
                 OP_VERIFY => {
                     gr.wake()?
-                    let out = gr.verify_stage(body, h.pos0, h.n_tokens)?
+                    let out = gr.verify_stage_k(body, h.pos0, h.n_tokens, h.aux)?
                     send_frame(cfd, ok_hdr, out)?
                 }
                 OP_DECODE => {

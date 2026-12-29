@@ -31,6 +31,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Buf    { 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer UVec4Buf  { uvec4    v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer ROU32A2   { uint  v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROU32Buf  { uint  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer ROU64Buf  { uint64_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROF32Buf  { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROUVec2Buf{ uvec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ROUVec4Buf{ uvec4 v[]; };
@@ -179,6 +180,78 @@ void decode8_bf16(uint64_t row, uint k, uint part, out float w[8]) {
     U16Buf p = U16Buf(row + uint64_t(k + 8u * part) * 2ul);
     for (uint i = 0u; i < 8u; i++) {
         w[i] = uintBitsToFloat(uint(p.v[i]) << 16u);
+    }
+}
+
+void decode8_q2_K(uint64_t row, uint k, uint part, out float w[8]) {
+    uint64_t b = row + uint64_t(k / 256u) * 84ul;
+    float d = load_f16(b + 80ul);
+    float dmin = load_f16(b + 82ul);
+    uint k0 = (k % 256u) + 8u * part;
+    uint is = k0 >> 4u;
+    uint sc = load_u8(b + uint64_t(is));
+    float dl = d * float(sc & 15u);
+    float ml = dmin * float(sc >> 4u);
+    uint h = k0 >> 7u;
+    uint rem = k0 & 127u;
+    uint q = rem >> 5u;
+    uint idx = rem & 31u;
+    uint shift = 2u * q;
+    uint64_t qp = b + 16ul + uint64_t(32u * h + idx);
+    for (uint i = 0u; i < 8u; i++) {
+        uint v = (load_u8(qp + uint64_t(i)) >> shift) & 3u;
+        w[i] = dl * float(v) - ml;
+    }
+}
+
+void decode8_q3_K(uint64_t row, uint k, uint part, out float w[8]) {
+    uint64_t b = row + uint64_t(k / 256u) * 110ul;
+    float d = load_f16(b + 108ul);
+    uint s0 = load_u32_unaligned(b + 96ul);
+    uint s1 = load_u32_unaligned(b + 100ul);
+    uint s2 = load_u32_unaligned(b + 104ul);
+    uint k0 = (k % 256u) + 8u * part;
+    uint is = k0 >> 4u;
+    uint word = 0u;
+    if (is < 4u)       word = (s0 & 0x0F0F0F0Fu) | ((s2 & 0x03030303u) << 4u);
+    else if (is < 8u)  word = (s1 & 0x0F0F0F0Fu) | (((s2 >> 2u) & 0x03030303u) << 4u);
+    else if (is < 12u) word = ((s0 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 4u) & 0x03030303u) << 4u);
+    else               word = ((s1 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 6u) & 0x03030303u) << 4u);
+    int sc = int((word >> (8u * (is & 3u))) & 0xFFu) - 32;
+    float dl = d * float(sc);
+    uint h = k0 >> 7u;
+    uint rem = k0 & 127u;
+    uint q = rem >> 5u;
+    uint idx = rem & 31u;
+    uint shift = 2u * q;
+    uint hbit = 4u * h + q;
+    uint64_t qp = b + 32ul + uint64_t(32u * h + idx);
+    uint64_t hp = b + uint64_t(idx);
+    for (uint i = 0u; i < 8u; i++) {
+        int lo = int((load_u8(qp + uint64_t(i)) >> shift) & 3u);
+        int hi = (((load_u8(hp + uint64_t(i)) >> hbit) & 1u) != 0u) ? 0 : 4;
+        w[i] = dl * float(lo - hi);
+    }
+}
+
+const float IQ4NL_TBL[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
+void decode8_iq4_xs(uint64_t row, uint k, uint part, out float w[8]) {
+    uint64_t b = row + uint64_t(k / 256u) * 136ul;
+    float d = load_f16(b);
+    uint scales_h = uint(U16Buf(b + 2ul).v[0]);
+    uint ib = (k % 256u) >> 5u;
+    uint sl = load_u8(b + 4ul + uint64_t(ib >> 1u));
+    uint ls = ((sl >> (4u * (ib & 1u))) & 15u) | (((scales_h >> (2u * ib)) & 3u) << 4u);
+    float dl = d * float(int(ls) - 32);
+    uint shift = (part >= 2u) ? 4u : 0u;
+    uint64_t qp = b + 8ul + uint64_t(16u * ib + 8u * (part & 1u));
+    for (uint i = 0u; i < 8u; i++) {
+        uint nib = (load_u8(qp + uint64_t(i)) >> shift) & 15u;
+        w[i] = dl * IQ4NL_TBL[nib];
     }
 }
 

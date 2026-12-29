@@ -1,14 +1,24 @@
-/// Strata-inspired Mixture-of-Experts (Qwen3-MoE / A3B) GPU Expert LRU Hot-Cache
-/// and Vulkan compute pipeline encoders.
-///
-/// Shared weights (embeddings, attention, norms, router, lm_head) stay resident in DEVICE_LOCAL GTT.
-/// 3D expert tensors remain memory-mapped on NVMe/RAM; active experts are faulted on demand into a
-/// bounded DEVICE_LOCAL GPU LRU hot-cache via batched madvise prefetch and persistent DMA staging.
+/// Strata-inspired Mixture-of-Experts (Qwen3-MoE / A3B) GPU Expert Hot-Cache,
+/// Zero-Copy Unified Memory Resident Expert Bank (VK_EXT_external_memory_host),
+/// W-TinyLFU streaming replacement, and fused Vulkan compute pipeline encoders.
 namespace bcpp
 
 @derive(Copy)
 pub struct MoePipes {
     priv router: Pipe
+    priv topk_softmax: Pipe
+    priv gu_q4_k: Pipe
+    priv gu_q6_k: Pipe
+    priv gu_q3_k: Pipe
+    priv gu_q2_k: Pipe
+    priv gu_iq4_xs: Pipe
+    priv gu_f16: Pipe
+    priv dr_q6_k: Pipe
+    priv dr_q4_k: Pipe
+    priv dr_q3_k: Pipe
+    priv dr_q2_k: Pipe
+    priv dr_iq4_xs: Pipe
+    priv dr_f16: Pipe
     priv reduce_k: Pipe
     priv gather: Pipe
     priv scatter_add: Pipe
@@ -19,6 +29,19 @@ pub fn MoePipes.open(g: Gpu, s: Shape) -> MoePipes needs { GpuSys } fails { GpuE
     let c = s.consts()
     MoePipes {
         router: g.pipeline("moe_router_f32", c)?,
+        topk_softmax: g.pipeline("moe_topk_softmax", c)?,
+        gu_q4_k: g.pipeline("moe_gate_up_swiglu_q4_K", c)?,
+        gu_q6_k: g.pipeline("moe_gate_up_swiglu_q6_K", c)?,
+        gu_q3_k: g.pipeline("moe_gate_up_swiglu_q3_K", c)?,
+        gu_q2_k: g.pipeline("moe_gate_up_swiglu_q2_K", c)?,
+        gu_iq4_xs: g.pipeline("moe_gate_up_swiglu_iq4_xs", c)?,
+        gu_f16: g.pipeline("moe_gate_up_swiglu_f16", c)?,
+        dr_q6_k: g.pipeline("moe_down_reduce_q6_K", c)?,
+        dr_q4_k: g.pipeline("moe_down_reduce_q4_K", c)?,
+        dr_q3_k: g.pipeline("moe_down_reduce_q3_K", c)?,
+        dr_q2_k: g.pipeline("moe_down_reduce_q2_K", c)?,
+        dr_iq4_xs: g.pipeline("moe_down_reduce_iq4_xs", c)?,
+        dr_f16: g.pipeline("moe_down_reduce_f16", c)?,
         reduce_k: g.pipeline("moe_reduce_k", c)?,
         gather: g.pipeline("moe_gather_rows", c)?,
         scatter_add: g.pipeline("moe_scatter_add_rows", c)?,
@@ -33,6 +56,61 @@ pub fn MoePipes.enc_router(p: MoePipes, e: Enc, w: Buf, router_ref: TensorRef, x
     e.buf(2, out, 0)?
     e.params(3, [n_embd, n_experts, n_rows])?
     e.dispatch([n_experts, n_rows, 1u32], [64u32, 1u32, 1u32])?
+}
+
+pub fn MoePipes.enc_topk_softmax(p: MoePipes, e: Enc, router_out: Buf, ids_out: Buf, w_out: Buf, n_experts: u32, k_used: u32, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.topk_softmax)?
+    e.buf(0, router_out, 0)?
+    e.buf(1, ids_out, 0)?
+    e.buf(2, w_out, 0)?
+    e.params(3, [n_experts, k_used])?
+    e.dispatch([n_rows, 1u32, 1u32], [128u32, 1u32, 1u32])?
+}
+
+pub fn MoePipes.enc_gate_up_swiglu(p: MoePipes, e: Enc, ggml_type: u32, gate_bdas: At, up_bdas: At, xn: Buf, ids: Buf, act: Buf, n_embd: u32, n_ff_exp: u32, k_used: u32, n_rows: u32, rb_gate: u32, rb_up: u32) needs { GpuSys } fails { GpuError } {
+    let pipe = match ggml_type {
+        12 => p.gu_q4_k
+        14 => p.gu_q6_k
+        11 => p.gu_q3_k
+        10 => p.gu_q2_k
+        23 => p.gu_iq4_xs
+        1 => p.gu_f16
+        _ => fail GpuError { message: "moe_gate_up_swiglu unsupported ggml_type $ggml_type" }
+    }
+    if n_ff_exp % 4 != 0 || n_embd % 256 != 0 {
+        fail GpuError { message: "moe_gate_up_swiglu unsupported shape ${n_embd}x${n_ff_exp}" }
+    }
+    e.pipe(pipe)?
+    e.buf(0, gate_bdas.buf, gate_bdas.off)?
+    e.buf(1, up_bdas.buf, up_bdas.off)?
+    e.buf(2, xn, 0)?
+    e.buf(3, ids, 0)?
+    e.buf(4, act, 0)?
+    e.params(5, [n_embd, n_ff_exp, k_used, rb_gate, rb_up])?
+    e.dispatch([n_ff_exp / 4u32, k_used, n_rows], [128u32, 1u32, 1u32])?
+}
+
+pub fn MoePipes.enc_down_reduce(p: MoePipes, e: Enc, ggml_type: u32, down_bdas: At, act: Buf, ids: Buf, weights: Buf, out_o: Buf, n_ff_exp: u32, n_embd: u32, k_used: u32, n_rows: u32, rb_down: u32) needs { GpuSys } fails { GpuError } {
+    let pipe = match ggml_type {
+        14 => p.dr_q6_k
+        12 => p.dr_q4_k
+        11 => p.dr_q3_k
+        10 => p.dr_q2_k
+        23 => p.dr_iq4_xs
+        1 => p.dr_f16
+        _ => fail GpuError { message: "moe_down_reduce unsupported ggml_type $ggml_type" }
+    }
+    if n_embd % 4 != 0 || n_ff_exp % 256 != 0 {
+        fail GpuError { message: "moe_down_reduce unsupported shape ${n_ff_exp}x${n_embd}" }
+    }
+    e.pipe(pipe)?
+    e.buf(0, down_bdas.buf, down_bdas.off)?
+    e.buf(1, act, 0)?
+    e.buf(2, ids, 0)?
+    e.buf(3, weights, 0)?
+    e.buf(4, out_o, 0)?
+    e.params(5, [n_ff_exp, n_embd, k_used, rb_down])?
+    e.dispatch([n_embd / 4u32, n_rows, 1u32], [128u32, 1u32, 1u32])?
 }
 
 pub fn MoePipes.enc_reduce_k(p: MoePipes, e: Enc, tmp: Buf, weights: Buf, out: Buf, n_embd: u32, k_cnt: u32) needs { GpuSys } fails { GpuError } {
@@ -73,6 +151,17 @@ pub fn MoePipes.enc_zero(p: MoePipes, e: Enc, buf: Buf, count: u32) needs { GpuS
 priv const NO_KEY: u64 = 0xFFFFFFFFFFFFFFFFu64
 
 pub struct ExpertCache {
+    /// True when 100% of local experts are permanently GPU-addressable (L1 GTT + optional
+    /// zero-copy VK_EXT_external_memory_host L2 RAM), enabling 1-CB GPU-routed fused execution.
+    pub resident: bool
+    pub res_gtt_layers: u32
+    pub res_ram_layers: u32
+    pub res_gtt_bytes: u64
+    pub res_ram_bytes: u64
+    pub gate_bdas: Buf
+    pub up_bdas: Buf
+    pub down_bdas: Buf
+    pub n_experts_per_layer: u32
     pub buf: Buf
     pub file: MmapFile
     pub n_slots: u32
@@ -85,26 +174,111 @@ pub struct ExpertCache {
     pub hits: u64
     pub misses: u64
     priv path: str
+    priv layers: Vec<Layer>
+    priv cache_mb: u32
+    priv ram_mb: u32
+    priv res_bufs: Vec<Buf>
     priv key_to_slot: Map<u64, u32>
     priv slot_key: Vec<u64>
     priv last_used: Vec<u64>
+    priv slot_freq: Vec<u32>
     priv tick: u64
 }
 
 priv fn align256(x: u64) -> u64 { (x + 255u64) & ~255u64 }
 
-/// Allocates a bounded DEVICE_LOCAL GPU LRU hot-cache for MoE experts backed by host mmap.
-/// `cache_mb == 0` picks a safe default (512 MiB, or enough for all local experts if smaller).
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push_u32_le((v & 0xFFFFFFFFu64).to_u32())
+    out.push_u32_le(((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn load_resident_banks(g: Gpu, path: str, layers: [Layer], gtt_budget: u64) -> (Vec<Buf>, Buf, Buf, Buf, u32, u32, u64, u64) needs { GpuSys } fails { GpuError } {
+    let res_bufs: Vec<Buf> = []
+    let g_bytes: Vec<u8> = []
+    let u_bytes: Vec<u8> = []
+    let d_bytes: Vec<u8> = []
+    let gtt_used: u64 = 0
+    let ram_used: u64 = 0
+    let gtt_layers: u32 = 0
+    let ram_layers: u32 = 0
+
+    for li in 0u64..layers.len() {
+        let ly = layers[li]
+        let ge = ly.ffn_gate_exps
+        let ue = ly.ffn_up_exps
+        let de = ly.ffn_down_exps
+        let n_exp = ge.n_experts.to_u64()
+        let g_tot = ge.expert_bytes * n_exp
+        let u_tot = ue.expert_bytes * n_exp
+        let d_tot = de.expert_bytes * n_exp
+        let u_dst = align256(g_tot)
+        let d_dst = align256(u_dst + u_tot)
+        let layer_tot = align256(d_dst + d_tot)
+
+        let src_offs: Vec<u64> = [ge.file_off, ue.file_off, de.file_off]
+        let dst_offs: Vec<u64> = [0u64, u_dst, d_dst]
+        let lens: Vec<u64> = [g_tot, u_tot, d_tot]
+
+        let buf = if gtt_used + layer_tot <= gtt_budget {
+            gtt_used += layer_tot
+            gtt_layers += 1
+            g.load_file_slices(path.clone(), src_offs, dst_offs, lens, layer_tot)?
+        } else {
+            ram_used += layer_tot
+            ram_layers += 1
+            g.load_host_slices(path.clone(), src_offs, dst_offs, lens, layer_tot)?
+        }
+        let base_bda = buf.bda()
+        if base_bda == 0 {
+            for b in res_bufs { b.release() }
+            buf.release()
+            fail GpuError { message: "moe-resident: buffer has zero device address" }
+        }
+        for e in 0u64..n_exp {
+            push_u64_le(mut g_bytes, base_bda + e * ge.expert_bytes)
+            push_u64_le(mut u_bytes, base_bda + u_dst + e * ue.expert_bytes)
+            push_u64_le(mut d_bytes, base_bda + d_dst + e * de.expert_bytes)
+        }
+        res_bufs.push(buf)
+    }
+
+    let gate_bdas = g.buffer(g_bytes.len())?
+    gate_bdas.write(0, g_bytes)?
+    let up_bdas = g.buffer(u_bytes.len())?
+    up_bdas.write(0, u_bytes)?
+    let down_bdas = g.buffer(d_bytes.len())?
+    down_bdas.write(0, d_bytes)?
+    (res_bufs, gate_bdas, up_bdas, down_bdas, gtt_layers, ram_layers, gtt_used, ram_used)
+}
+
+/// Opens a MoE expert store:
+/// - If all local layers fit inside `cache_mb` (L1 DEVICE_LOCAL GTT) + `ram_mb` (L2 zero-copy
+///   VK_EXT_external_memory_host RAM), builds a 100% resident GPU-addressable bank enabling
+///   single-command-buffer GPU-routed fused execution with zero disk I/O and zero CPU readbacks.
+/// - Otherwise opens a bounded W-TinyLFU GPU hot-cache backed by host mmap for streaming models
+///   larger than physical memory.
 pub fn ExpertCache.open(g: Gpu, path: str, layers: [Layer], cache_mb: u32, min_slots: u32) -> ExpertCache needs { GpuSys } fails { GpuError } {
+    ExpertCache.open_ex(g, path, layers, cache_mb, 0u32, min_slots)?
+}
+
+pub fn ExpertCache.open_ex(g: Gpu, path: str, layers: [Layer], cache_mb: u32, ram_mb: u32, min_slots: u32) -> ExpertCache needs { GpuSys } fails { GpuError } {
     let max_gate: u64 = 0
     let max_up: u64 = 0
     let max_down: u64 = 0
     let total_exps: u64 = 0
+    let total_layer_bytes: u64 = 0
+    let n_exp_per: u32 = 0
     for ly in layers {
         if ly.ffn_gate_exps.expert_bytes > max_gate { max_gate = ly.ffn_gate_exps.expert_bytes }
         if ly.ffn_up_exps.expert_bytes > max_up { max_up = ly.ffn_up_exps.expert_bytes }
         if ly.ffn_down_exps.expert_bytes > max_down { max_down = ly.ffn_down_exps.expert_bytes }
-        total_exps += ly.ffn_gate_exps.n_experts.to_u64()
+        let ne = ly.ffn_gate_exps.n_experts.to_u64()
+        n_exp_per = ly.ffn_gate_exps.n_experts
+        total_exps += ne
+        let g_tot = ly.ffn_gate_exps.expert_bytes * ne
+        let u_tot = ly.ffn_up_exps.expert_bytes * ne
+        let d_tot = ly.ffn_down_exps.expert_bytes * ne
+        total_layer_bytes += align256(align256(align256(g_tot) + u_tot) + d_tot)
     }
     let gate_off: u64 = 0
     let up_off = align256(max_gate)
@@ -114,9 +288,63 @@ pub fn ExpertCache.open(g: Gpu, path: str, layers: [Layer], cache_mb: u32, min_s
         fail GpuError { message: "MoE model has zero expert byte size" }
     }
 
-    let req_bytes: u64 = if cache_mb > 0 { cache_mb.to_u64() * 1_048_576u64 } else { 512u64 * 1_048_576u64 }
+    let gtt_budget: u64 = if cache_mb > 0 { cache_mb.to_u64() * 1_048_576u64 } else { 512u64 * 1_048_576u64 }
+    let ram_budget: u64 = ram_mb.to_u64() * 1_048_576u64
+    let can_fuse = layers.len() > 0 && n_exp_per <= 512
+    for ly in layers {
+        let gt = ly.ffn_gate_exps.ggml_type
+        let ut = ly.ffn_up_exps.ggml_type
+        let dt = ly.ffn_down_exps.ggml_type
+        let gt_ok = gt == 1 || gt == 10 || gt == 11 || gt == 12 || gt == 14 || gt == 23
+        let dt_ok = dt == 1 || dt == 10 || dt == 11 || dt == 12 || dt == 14 || dt == 23
+        if !gt_ok || !dt_ok || gt != ut ||
+            ly.ffn_gate_exps.n_in % 256 != 0 || ly.ffn_gate_exps.n_out % 4 != 0 ||
+            ly.ffn_down_exps.n_in % 256 != 0 || ly.ffn_down_exps.n_out % 4 != 0 {
+            can_fuse = false
+            break
+        }
+    }
+
+    if can_fuse && total_layer_bytes <= gtt_budget + ram_budget {
+        let (res_bufs, gate_bdas, up_bdas, down_bdas, gtt_l, ram_l, gtt_b, ram_b) =
+            load_resident_banks(g, path.clone(), layers, gtt_budget)?
+        let dummy = g.buffer(16u64)?
+        return ExpertCache {
+            resident: true,
+            res_gtt_layers: gtt_l,
+            res_ram_layers: ram_l,
+            res_gtt_bytes: gtt_b,
+            res_ram_bytes: ram_b,
+            gate_bdas: gate_bdas,
+            up_bdas: up_bdas,
+            down_bdas: down_bdas,
+            n_experts_per_layer: n_exp_per,
+            buf: dummy,
+            file: MmapFile { raw: 0, len: 0 },
+            n_slots: total_exps.to_u32(),
+            total_exps: total_exps,
+            gate_off: gate_off,
+            up_off: up_off,
+            down_off: down_off,
+            slot_stride: slot_stride,
+            cache_bytes: gtt_b + ram_b,
+            hits: 0,
+            misses: 0,
+            path: path.clone(),
+            layers: layers.to_vec(),
+            cache_mb: cache_mb,
+            ram_mb: ram_mb,
+            res_bufs: move res_bufs,
+            key_to_slot: Map.new(),
+            slot_key: [],
+            last_used: [],
+            slot_freq: [],
+            tick: 0,
+        }
+    }
+
     let full_bytes = total_exps * slot_stride
-    let target_bytes = if req_bytes > full_bytes { full_bytes } else { req_bytes }
+    let target_bytes = if gtt_budget > full_bytes { full_bytes } else { gtt_budget }
     let n_slots_u64 = target_bytes / slot_stride
     let floor_slots = if min_slots.to_u64() > total_exps { total_exps } else { min_slots.to_u64() }
     if n_slots_u64 < floor_slots { n_slots_u64 = floor_slots }
@@ -125,10 +353,23 @@ pub fn ExpertCache.open(g: Gpu, path: str, layers: [Layer], cache_mb: u32, min_s
 
     let file = MmapFile.open(path.clone())?
     let buf = g.buffer(cache_bytes)?
+    let d1 = g.buffer(16u64)?
+    let d2 = g.buffer(16u64)?
+    let d3 = g.buffer(16u64)?
     let slot_key: Vec<u64> = Vec.filled(n_slots_u64, NO_KEY)
     let last_used: Vec<u64> = Vec.filled(n_slots_u64, 0u64)
+    let slot_freq: Vec<u32> = Vec.filled(n_slots_u64, 0u32)
 
     ExpertCache {
+        resident: false,
+        res_gtt_layers: 0,
+        res_ram_layers: 0,
+        res_gtt_bytes: 0,
+        res_ram_bytes: 0,
+        gate_bdas: d1,
+        up_bdas: d2,
+        down_bdas: d3,
+        n_experts_per_layer: n_exp_per,
         buf: buf,
         file: file,
         n_slots: n_slots_u64.to_u32(),
@@ -141,39 +382,72 @@ pub fn ExpertCache.open(g: Gpu, path: str, layers: [Layer], cache_mb: u32, min_s
         hits: 0,
         misses: 0,
         path: path.clone(),
+        layers: layers.to_vec(),
+        cache_mb: cache_mb,
+        ram_mb: ram_mb,
+        res_bufs: [],
         key_to_slot: Map.new(),
         slot_key: move slot_key,
         last_used: move last_used,
+        slot_freq: move slot_freq,
         tick: 0,
     }
 }
 
 pub fn ExpertCache.sleep(mut ec: ExpertCache) needs { GpuSys } {
     ec.buf.release()
+    ec.gate_bdas.release()
+    ec.up_bdas.release()
+    ec.down_bdas.release()
+    for b in ec.res_bufs { b.release() }
+    ec.res_bufs.clear()
     ec.key_to_slot = Map.new()
     for i in 0u64..ec.slot_key.len() {
         ec.slot_key[i] = NO_KEY
         ec.last_used[i] = 0
+        ec.slot_freq[i] = 0
     }
 }
 
 pub fn ExpertCache.wake(mut ec: ExpertCache, g: Gpu) needs { GpuSys } fails { GpuError } {
+    if ec.resident {
+        let gtt_budget: u64 = if ec.cache_mb > 0 { ec.cache_mb.to_u64() * 1_048_576u64 } else { 512u64 * 1_048_576u64 }
+        let (res_bufs, gate_bdas, up_bdas, down_bdas, gtt_l, ram_l, gtt_b, ram_b) =
+            load_resident_banks(g, ec.path.clone(), ec.layers, gtt_budget)?
+        ec.res_bufs = move res_bufs
+        ec.gate_bdas = gate_bdas
+        ec.up_bdas = up_bdas
+        ec.down_bdas = down_bdas
+        ec.res_gtt_layers = gtt_l
+        ec.res_ram_layers = ram_l
+        ec.res_gtt_bytes = gtt_b
+        ec.res_ram_bytes = ram_b
+        ec.buf = g.buffer(16u64)?
+        return
+    }
     ec.buf = g.buffer(ec.cache_bytes)?
+    ec.gate_bdas = g.buffer(16u64)?
+    ec.up_bdas = g.buffer(16u64)?
+    ec.down_bdas = g.buffer(16u64)?
     ec.key_to_slot = Map.new()
     for i in 0u64..ec.slot_key.len() {
         ec.slot_key[i] = NO_KEY
         ec.last_used[i] = 0
+        ec.slot_freq[i] = 0
     }
 }
 
-/// Ensures every expert in `expert_ids` for local layer `li` is resident in `ec.buf`.
-/// Missing experts are prefetched in parallel via madvise(MADV_WILLNEED) and uploaded in one
-/// batched persistent-staging DMA transfer. Returns the GPU cache slot index per input expert.
+/// Ensures every expert in `expert_ids` for local layer `li` is resident in `ec.buf` (streaming mode).
+/// Uses frequency-biased LRU (W-TinyLFU aging) so prefill sweeps do not evict hot core experts.
 pub fn ExpertCache.ensure_batch(mut ec: ExpertCache, li: u64, ly: Layer, expert_ids: [u32]) -> Vec<u32> needs { GpuSys } fails { GpuError } {
     ec.tick += 1
     let cur_tick = ec.tick
+    if cur_tick % 1024 == 0 {
+        for s in 0u64..ec.slot_freq.len() {
+            ec.slot_freq[s] = ec.slot_freq[s] >> 1u32
+        }
+    }
 
-    // 1. Deduplicate unique experts in this batch and pin hits first so misses never evict them.
     let uniq: Vec<u32> = []
     let misses: Vec<u32> = []
     for eid in expert_ids {
@@ -181,7 +455,9 @@ pub fn ExpertCache.ensure_batch(mut ec: ExpertCache, li: u64, ly: Layer, expert_
         uniq.push(eid)
         let key = (li << 32u64) | eid.to_u64()
         if ec.key_to_slot.lookup(key) is .Some(slot) {
-            ec.last_used[slot.to_u64()] = cur_tick
+            let si = slot.to_u64()
+            ec.last_used[si] = cur_tick
+            if ec.slot_freq[si] < 64 { ec.slot_freq[si] += 1 }
             ec.hits += 1
         } else {
             misses.push(eid)
@@ -189,7 +465,6 @@ pub fn ExpertCache.ensure_batch(mut ec: ExpertCache, li: u64, ly: Layer, expert_
         }
     }
 
-    // 2. Batch-prefetch and DMA-upload all missing experts into LRU victim slots.
     if misses.len() > 0 {
         let src_offs: Vec<u64> = []
         let dst_offs: Vec<u64> = []
@@ -200,18 +475,23 @@ pub fn ExpertCache.ensure_batch(mut ec: ExpertCache, li: u64, ly: Layer, expert_
 
         for eid in misses {
             let e64 = eid.to_u64()
-            // Pick victim with smallest last_used < cur_tick (never evict current batch).
             let best_slot: u64 = 0
-            let best_tick: u64 = std.u64.MAX
+            let best_score: u64 = std.u64.MAX
             for s in 0u64..ec.n_slots.to_u64() {
                 let lu = ec.last_used[s]
-                if lu < best_tick {
-                    best_tick = lu
+                if lu >= cur_tick { continue }
+                if lu == 0 {
                     best_slot = s
-                    if lu == 0 { break }
+                    best_score = 0
+                    break
+                }
+                let score = lu + ec.slot_freq[s].to_u64() * 4u64
+                if score < best_score {
+                    best_score = score
+                    best_slot = s
                 }
             }
-            if best_tick >= cur_tick {
+            if best_score == std.u64.MAX {
                 fail GpuError { message: "moe-cache: too few slots (${ec.n_slots}) for ${uniq.len()} active experts" }
             }
             let old_key = ec.slot_key[best_slot]
@@ -221,6 +501,7 @@ pub fn ExpertCache.ensure_batch(mut ec: ExpertCache, li: u64, ly: Layer, expert_
             let key = (li << 32u64) | e64
             ec.slot_key[best_slot] = key
             ec.last_used[best_slot] = cur_tick
+            ec.slot_freq[best_slot] = 1
             ec.key_to_slot.insert(key, best_slot.to_u32())
 
             let base_dst = best_slot * ec.slot_stride

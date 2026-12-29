@@ -344,10 +344,157 @@ priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio,
     agents(args[1].clone(), prefix, suffixes, n, ignore_eos, json, demo, sp)?
 }
 
-/// The release version of both binaries.
-pub const VERSION: str = "1.0.0"
+priv fn align_up(x: u64, a: u64) -> u64 {
+    if a <= 1 { return x }
+    let r = x % a
+    if r == 0 { x } else { x + (a - r) }
+}
 
-priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  open the GPU and check the kernels\n  info MODEL                 print the model config and tensors\n  tokenize MODEL FILE        print the token IDs of a text file\n  generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json]\n  agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]\n  -h, --help                 print this text\n  -V, --version              print the version\nSAMPLING:"
+/// Parses `blk.<N>.*` layer index from a tensor name, or returns None for non-layer tensors.
+priv fn blk_layer_of(name: str) -> Option<u32> {
+    if !name.starts_with("blk.") { return .None }
+    let rest = name[4..name.len()]
+    let dot = std.text.find(rest, ".") ?? std.u64.MAX
+    if dot == std.u64.MAX || dot == 0 { return .None }
+    let num = rest[0..dot].clone()
+    let v = std.num.parse_u32(num) catch { _ => return .None }
+    .Some(v)
+}
+
+/// Extracts a standalone shard GGUF containing only layers `[layer_start, layer_end)`, plus
+/// `token_embd` (for stage 0 or tied head), `rope_freqs`, and `output_norm`/`output` (for final stage).
+priv fn shard_extract(src: str, dst: str, layer_start: u32, layer_end: u32) needs { std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let st = try { std.sys.Fs.stat(src.clone())? } catch {
+        std.sys.IoError { kind, path: p } => fail GpuError { message: "cannot stat $p: $kind" }
+    }
+    let file_len = st.len
+    let head = read_head_file(src.clone())?
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() { fail GpuError { message: "invalid GGUF file $src: ${std.text.show(info.status)}" } }
+    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
+        fail GpuError { message: "missing general.architecture in $src" }
+    }
+    let .Some(n_layers) = gguf.get_u32(head, "$arch.block_count") else {
+        fail GpuError { message: "missing $arch.block_count in $src" }
+    }
+    let end_l = if layer_end == 0 { n_layers } else { layer_end }
+    if layer_start >= end_l || end_l > n_layers {
+        fail GpuError { message: "invalid layer range [$layer_start, $end_l) for $n_layers layers" }
+    }
+
+    let has_output_weight = false
+    let it0 = gguf.TensorIter.new(info)
+    while it0.next(head) is .Some(t) {
+        if (t.name.to_str(head) ?? "") == "output.weight" { has_output_weight = true; break }
+    }
+    let want_embed = layer_start == 0 || (end_l == n_layers && !has_output_weight)
+    let want_head = end_l == n_layers
+
+    let kept_names: Vec<str> = []
+    let kept_ndims: Vec<u32> = []
+    let kept_dims: Vec<[u64; 4]> = []
+    let kept_types: Vec<u32> = []
+    let kept_src_off: Vec<u64> = []
+    let kept_len: Vec<u64> = []
+    let kept_dst_rel: Vec<u64> = []
+    let cur_rel: u64 = 0
+    let align = info.alignment
+
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "non-UTF8 tensor name" } }
+        let keep = if blk_layer_of(name.clone()) is .Some(li) {
+            li >= layer_start && li < end_l
+        } else if name == "rope_freqs.weight" {
+            true
+        } else if name == "token_embd.weight" {
+            want_embed
+        } else if name == "output_norm.weight" || name == "output.weight" {
+            want_head
+        } else {
+            false
+        }
+        if !keep { continue }
+        cur_rel = align_up(cur_rel, align)
+        kept_names.push(name)
+        kept_ndims.push(t.n_dims)
+        kept_dims.push(t.dims)
+        kept_types.push(t.elem_type)
+        kept_src_off.push(info.data_offset + t.offset)
+        kept_len.push(t.byte_len)
+        kept_dst_rel.push(cur_rel)
+        cur_rel += t.byte_len
+    }
+
+    let hdr: Vec<u8> = []
+    hdr.push_u32_le(gguf.MAGIC_LE)
+    hdr.push_u32_le(info.version)
+    hdr.push_u64_le(kept_names.len())
+    hdr.push_u64_le(info.kv_count)
+    for b in head[24..info.tensor_table_offset] { hdr.push(b) }
+    for i in 0u64..kept_names.len() {
+        let nb = std.bytes.of_str(kept_names[i])
+        hdr.push_u64_le(nb.len())
+        for b in nb { hdr.push(b) }
+        let nd = kept_ndims[i]
+        hdr.push_u32_le(nd)
+        let d = kept_dims[i]
+        for k in 0u32..nd { hdr.push_u64_le(d[k.to_u64()]) }
+        hdr.push_u32_le(kept_types[i])
+        hdr.push_u64_le(kept_dst_rel[i])
+    }
+    let data_start = align_up(hdr.len(), align)
+    while hdr.len() < data_start { hdr.push(0u8) }
+
+    try {
+        let rfd = std.sys.Fs.open(src.clone(), std.sys.OpenHow.Read)?
+        defer { std.sys.Fs.close(move rfd) ?? () }
+        let out_f = std.sys.AtomicFile.create(dst.clone(), 420u32)?
+        let chunk_max: u64 = 4_194_304
+        let zeros: Vec<u8> = Vec.filled(align, 0u8)
+        let err: Option<std.sys.IoError> = try {
+            out_f.write_all(hdr)?
+            let written_rel: u64 = 0
+            for i in 0u64..kept_names.len() {
+                let target_rel = kept_dst_rel[i]
+                if target_rel > written_rel {
+                    let pad = target_rel - written_rel
+                    out_f.write_all(zeros[0..pad])?
+                    written_rel = target_rel
+                }
+                let src_p = kept_src_off[i]
+                let rem = kept_len[i]
+                while rem > 0 {
+                    let take = std.num.min(chunk_max, rem)
+                    let buf = std.bytes.Bytes.with_capacity(take)
+                    let got = std.sys.Fs.read_at(rfd, src_p, take, mut buf)?
+                    if got == 0 { break }
+                    out_f.write_all(buf.view_range(0, got))?
+                    src_p += got
+                    rem -= got
+                    written_rel += got
+                }
+            }
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        match err {
+            .Some(e) => { out_f.abort(); fail e }
+            .None => out_f.commit()?
+        }
+    } catch {
+        std.sys.IoError { kind, path: p } => fail GpuError { message: "shard-extract io error ($kind) on $p" }
+    }
+    let out_mb = (data_start + cur_rel) / 1_048_576
+    let src_mb = file_len / 1_048_576
+    std.sys.Stdio.eprintln("shard-extract: [$layer_start..$end_l)/$n_layers -> $dst (${kept_names.len()} tensors, $out_mb MiB from $src_mb MiB)")
+}
+
+/// The release version of both binaries.
+pub const VERSION: str = "0.4.0"
+
+priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  open the GPU and check the kernels\n  info MODEL                 print the model config and tensors\n  tokenize MODEL FILE        print the token IDs of a text file\n  generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json]\n  agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]\n  shard-extract SRC DST START END  extract a standalone layer-range shard GGUF\n  -h, --help                 print this text\n  -V, --version              print the version\nSAMPLING:"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals } {
     let args = std.os.args()
@@ -366,6 +513,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty,
                 }
                 "generate" => generate_cmd(args)?
                 "agents" => return agents_cmd(args)?
+                "shard-extract" => {
+                    if args.len() < 5 { fail GpuError { message: "usage: blood_cpp shard-extract SRC DST LAYER_START LAYER_END" } }
+                    let ls = flag_u32("LAYER_START", args[3].clone())?
+                    let le = flag_u32("LAYER_END", args[4].clone())?
+                    shard_extract(args[1].clone(), args[2].clone(), ls, le)?
+                }
                 "help" | "-h" | "--help" => out("$USAGE $SAMPLE_USAGE\n")?
                 "-V" | "--version" => out("blood_cpp $VERSION\n")?
                 _ => fail GpuError { message: "$USAGE $SAMPLE_USAGE" }

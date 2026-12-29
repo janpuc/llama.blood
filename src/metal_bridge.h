@@ -12,6 +12,12 @@ int32_t  bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
                              const uint64_t *dst_offs, size_t dst_n,
                              const uint64_t *lens, size_t len_n,
                              uint64_t total_bytes, uint64_t *out_buf);
+int32_t  bc_load_host_slices(uint64_t dev, const uint8_t *path, size_t path_len,
+                             const uint64_t *src_offs, size_t src_n,
+                             const uint64_t *dst_offs, size_t dst_n,
+                             const uint64_t *lens, size_t len_n,
+                             uint64_t total_bytes, uint64_t *out_buf);
+uint64_t bc_buffer_bda(uint64_t buf);
 int32_t  bc_file_open(const uint8_t *path, size_t path_len, uint64_t *out_file, uint64_t *out_len);
 void     bc_file_close(uint64_t handle);
 int32_t  bc_file_prefetch(uint64_t handle, const uint64_t *src_offs, size_t src_n,

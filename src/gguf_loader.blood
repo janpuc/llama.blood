@@ -60,13 +60,14 @@ priv fn type_name(t: u32) -> str {
         12 => "Q4_K"
         13 => "Q5_K"
         14 => "Q6_K"
+        23 => "IQ4_XS"
         30 => "BF16"
         _ => "unknown"
     }
 }
 
 /// Types with matrix product kernels.
-priv fn weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || t == 12 || t == 14 || t == 30 }
+priv fn weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || t == 10 || t == 11 || t == 12 || t == 14 || t == 23 || t == 30 }
 
 /// Norms and `rope_freqs` are read as plain floats.
 priv fn vector_type_ok(t: u32) -> bool { t == 0 }
@@ -142,9 +143,14 @@ priv fn check_no_overlaps(names: [str], starts: [u64], ends: [u64]) -> () fails 
     }
 }
 
-/// Validates a GGUF header held in `head` and builds the config and weight table.
-/// `file_len` is the real file size, so a file cut short fails here.
+/// Validates a GGUF header held in `head` and builds the config and weight table for all layers.
 pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
+    parse_meta_shard(head, file_len, 0u32, 0u32)?
+}
+
+/// Validates a GGUF header held in `head` for layers `[layer_start, layer_end)` (`layer_end == 0`
+/// means all layers). Supports both full GGUFs and shard-trimmed GGUFs produced by `shard-extract`.
+pub fn parse_meta_shard(head: [u8], file_len: u64, layer_start: u32, layer_end: u32) -> Meta fails { GpuError } {
     let info = gguf.inspect(head, file_len)
     if !info.is_ok() {
         let why = match info.status {
@@ -238,26 +244,51 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let q_dim = heads * head_dim
     let kv_dim = kv_heads * head_dim
 
-    let token_embd = need_tensor(index, refs, "token_embd.weight")?
-    // Q4_1 has a matrix product kernel but no embed kernel.
-    if !weight_type_ok(token_embd.ggml_type) || token_embd.ggml_type == 3 {
-        fail GpuError { message: "token_embd.weight has type ${token_embd.ggml_type} (${type_name(token_embd.ggml_type)}), want F16, Q4_0, Q8_0, Q4_K, Q6_K, or BF16" }
+    let end_l = if layer_end == 0 { n_layers } else { layer_end }
+    if layer_start >= end_l || end_l > n_layers {
+        fail GpuError { message: "invalid shard layer range [$layer_start, $end_l) for model with $n_layers layers" }
     }
-    if token_embd.n_in != n_embd || token_embd.n_out == 0 {
-        fail GpuError { message: "unexpected shape [${token_embd.n_in}, ${token_embd.n_out}] for token_embd.weight, want [$n_embd, >0]" }
-    }
-    let n_vocab = token_embd.n_out
-    let rope_base = need_f32(head, "$arch.rope.freq_base")?
+    let need_embed = layer_start == 0
+    let need_head = end_l == n_layers
+
     let none = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
     let none_exp = empty_expert_ref()
+
+    let token_embd = if need_embed || index.contains("token_embd.weight") {
+        let te = need_tensor(index, refs, "token_embd.weight")?
+        // Q4_1 has a matrix product kernel but no embed kernel.
+        if !weight_type_ok(te.ggml_type) || te.ggml_type == 3 {
+            fail GpuError { message: "token_embd.weight has type ${te.ggml_type} (${type_name(te.ggml_type)}), want F16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q6_K, IQ4_XS, or BF16" }
+        }
+        if te.n_in != n_embd || te.n_out == 0 {
+            fail GpuError { message: "unexpected shape [${te.n_in}, ${te.n_out}] for token_embd.weight, want [$n_embd, >0]" }
+        }
+        te
+    } else { none }
+
+    let n_vocab: u32 = if token_embd.n_out > 0 {
+        token_embd.n_out
+    } else if index.contains("output.weight") {
+        need_tensor(index, refs, "output.weight")?.n_out
+    } else if gguf.get_u32(head, "$arch.vocab_size") is .Some(v) {
+        v
+    } else if gguf.get_array_info(head, "tokenizer.ggml.tokens") is .Some(toks) {
+        toks.count.to_u32()
+    } else {
+        fail GpuError { message: "cannot determine vocabulary size from trimmed shard GGUF" }
+    }
+
+    let rope_base = need_f32(head, "$arch.rope.freq_base")?
     let rope_freqs = if index.contains("rope_freqs.weight") || needs_rope_freqs(head, arch, rope_base) {
         need_vector(index, refs, "rope_freqs.weight", head_dim / 2)?
     } else { none }
-    let output_norm = need_vector(index, refs, "output_norm.weight", n_embd)?
-    let output = if index.contains("output.weight") { need_weight(index, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
+    let output_norm = if need_head { need_vector(index, refs, "output_norm.weight", n_embd)? } else { none }
+    let output = if need_head {
+        if index.contains("output.weight") { need_weight(index, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
+    } else { none }
 
     let layers: Vec<Layer> = []
-    for l in 0u32..n_layers {
+    for l in layer_start..end_l {
         let p = "blk.$l."
         layers.push(Layer {
             attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,

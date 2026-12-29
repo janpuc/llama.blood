@@ -177,9 +177,10 @@ typedef struct {
     uint64_t bda;
     uint64_t len;
     uint8_t *mapped;     // persistent host pointer if HOST_VISIBLE
-    uint8_t *file_map;   // mmap() pointer if zero-copy imported via bc_map_file
+    uint8_t *file_map;   // mmap() or posix_memalign() pointer if zero-copy imported
     size_t file_map_len;
     bool is_imported_host;
+    bool is_malloc_host;
     bool is_readonly;
     uint32_t mem_type;
 } bc_buf;
@@ -1085,6 +1086,87 @@ int32_t bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
     return 0;
 }
 
+uint64_t bc_buffer_bda(uint64_t buf) {
+    bc_buf *b = bc_get(buf, BC_BUF);
+    return b ? b->bda : 0ull;
+}
+
+// Loads file slices into page-aligned host RAM and imports zero-copy into Vulkan via
+// VK_EXT_external_memory_host (amdgpu userptr on APUs). Falls back to bc_load_file_slices
+// when VK_EXT_external_memory_host is unavailable (e.g. Lavapipe CI).
+int32_t bc_load_host_slices(uint64_t dev, const uint8_t *path, size_t path_len,
+                            const uint64_t *src_offs, size_t src_n,
+                            const uint64_t *dst_offs, size_t dst_n,
+                            const uint64_t *lens, size_t len_n,
+                            uint64_t total_bytes, uint64_t *out_buf) {
+    bc_dev *d = bc_get(dev, BC_DEV);
+    if (!d) return bc_fail("not a device");
+    if (!d->has_ext_mem_host) {
+        return bc_load_file_slices(dev, path, path_len, src_offs, src_n, dst_offs, dst_n, lens, len_n, total_bytes, out_buf);
+    }
+    if (src_n != dst_n || src_n != len_n || total_bytes == 0) {
+        return bc_fail("invalid host slice specification");
+    }
+    char p[4096];
+    if (path_len >= sizeof p) return bc_fail("path too long");
+    memcpy(p, path, path_len);
+    p[path_len] = 0;
+
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return bc_fail(strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return bc_fail("cannot stat model file");
+    }
+    uint64_t flen = (uint64_t)st.st_size;
+    for (size_t i = 0; i < src_n; i++) {
+        if (src_offs[i] > flen || lens[i] > flen - src_offs[i] ||
+            dst_offs[i] > total_bytes || lens[i] > total_bytes - dst_offs[i]) {
+            close(fd);
+            return bc_fail("host slice out of bounds");
+        }
+    }
+
+    size_t align = (size_t)getpagesize();
+    if (d->host_align > align) align = (size_t)d->host_align;
+    size_t alloc_len = (size_t)((total_bytes + (uint64_t)align - 1ull) & ~((uint64_t)align - 1ull));
+    void *mem = NULL;
+    if (posix_memalign(&mem, align, alloc_len) != 0 || !mem) {
+        close(fd);
+        return bc_fail("posix_memalign failed for host expert bank");
+    }
+    for (size_t i = 0; i < src_n; i++) {
+        uint64_t done = 0;
+        while (done < lens[i]) {
+            ssize_t n = pread(fd, (uint8_t *)mem + dst_offs[i] + done, (size_t)(lens[i] - done), (off_t)(src_offs[i] + done));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                int e = errno;
+                free(mem);
+                close(fd);
+                return bc_fail(strerror(e));
+            }
+            if (n == 0) {
+                free(mem);
+                close(fd);
+                return bc_fail("unexpected EOF reading host expert slices");
+            }
+            done += (uint64_t)n;
+        }
+    }
+    close(fd);
+
+    bc_buf *b = NULL;
+    if (bc_try_import_host_map(d, mem, alloc_len, total_bytes, &b) != 0) {
+        free(mem);
+        return bc_load_file_slices(dev, path, path_len, src_offs, src_n, dst_offs, dst_n, lens, len_n, total_bytes, out_buf);
+    }
+    b->is_malloc_host = true;
+    *out_buf = bc_handle(b);
+    return 0;
+}
+
 int32_t bc_file_open(const uint8_t *path, size_t path_len, uint64_t *out_file, uint64_t *out_len) {
     char p[4096];
     if (path_len >= sizeof p) return bc_fail("path too long");
@@ -1158,7 +1240,7 @@ static int32_t bc_ensure_exp_stg(bc_dev *d, size_t cap) {
     d->GetBufferMemoryRequirements(d->dev, buf, &mr);
     int32_t mt = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits,
                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                  0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) {
         mt = bc_find_mem_type(&d->mem_props, mr.memoryTypeBits,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -1421,6 +1503,9 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
     if (strcmp(s, "attn_bidir_batch") == 0) { *words_mask = 1u << 5; *primary_u = 5; *req_tx = 64; return 1; }
     if (strcmp(s, "gather_rows") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
     if (strcmp(s, "moe_router_f32") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 64; return 1; }
+    if (strcmp(s, "moe_topk_softmax") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 128; return 1; }
+    if (strncmp(s, "moe_gate_up_swiglu_", 19) == 0) { *words_mask = 1u << 5; *primary_u = 5; *req_tx = 128; return 1; }
+    if (strncmp(s, "moe_down_reduce_", 16) == 0) { *words_mask = 1u << 5; *primary_u = 5; *req_tx = 128; return 1; }
     if (strcmp(s, "moe_reduce_k") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
     if (strcmp(s, "moe_gather_rows") == 0) { *words_mask = 1u << 3; *primary_u = 3; *req_tx = 256; return 1; }
     if (strcmp(s, "moe_scatter_add_rows") == 0) { *words_mask = 1u << 4; *primary_u = 4; *req_tx = 256; return 1; }
@@ -1831,7 +1916,10 @@ void bc_release(uint64_t h) {
             if (b->mapped) d->UnmapMemory(d->dev, b->mem);
             if (b->buf) d->DestroyBuffer(d->dev, b->buf, NULL);
             if (b->mem) d->FreeMemory(d->dev, b->mem, NULL);
-            if (b->file_map) munmap(b->file_map, b->file_map_len);
+            if (b->file_map) {
+                if (b->is_malloc_host) free(b->file_map);
+                else munmap(b->file_map, b->file_map_len);
+            }
             atomic_fetch_sub(&d->allocated, b->is_imported_host ? b->file_map_len : b->len);
             bc_dev_unref(d);
             break;

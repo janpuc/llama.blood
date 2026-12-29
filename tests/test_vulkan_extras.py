@@ -15,7 +15,7 @@ import time
 import urllib.request
 
 import numpy as np
-from gguf import GGUFWriter
+from gguf import GGMLQuantizationType, GGUFWriter, quants
 
 rng = np.random.default_rng(42)
 
@@ -849,15 +849,248 @@ def test_speculative_decoding_e2e():
                         pr.kill()
 
 
+def test_extra_quants():
+    """Verify Q2_K (10), Q3_K (11), and IQ4_XS (23) decode and prefill Vulkan kernels
+    against gguf.quants.dequantize FP64 reference."""
+    extra_types = {
+        10: ("Q2_K", 84, 256),
+        11: ("Q3_K", 110, 256),
+        23: ("IQ4_XS", 136, 256),
+    }
+    offset = 64
+    for t, (name, bsize, per) in extra_types.items():
+        for kernel, n_in, n_out, n_rows in [
+            ("mul_mm_dec", 512, 128, 1),
+            ("mul_mm_dec", 768, 132, 8),
+            ("mul_mm_pre", 512, 128, 17),
+        ]:
+            # Quantize smooth random FP32 weights using gguf's reference quantizer so scales are well-formed.
+            w_f32 = (rng.standard_normal((n_out, n_in)) * 0.25).astype(np.float32)
+            weight = quants.quantize(w_f32, GGMLQuantizationType(t))
+            w_ref = quants.dequantize(weight, GGMLQuantizationType(t)).astype(np.float64).reshape(n_out, n_in)
+            x = rng.standard_normal((n_rows, n_in)).astype("<f4")
+            ref = x.astype(np.float64) @ w_ref.T
+            rows_shape = n_rows if kernel == "mul_mm_dec" else 1
+            row_bytes = (n_in // per) * bsize
+            with tempfile.TemporaryDirectory() as d:
+                np.concatenate([np.full(offset, 0xFF, np.uint8), weight.ravel()]).tofile(os.path.join(d, "weight.bin"))
+                x.tofile(os.path.join(d, "x.bin"))
+                np.array([rows_shape, 16, 8, 128, offset, t, n_in, n_out, row_bytes, n_rows], "<u4").tofile(
+                    os.path.join(d, "params.bin")
+                )
+                run_gate1(kernel, d)
+                got = np.fromfile(os.path.join(d, "out.bin"), "<f4").reshape(n_rows, n_out)
+            top = float(np.abs(ref).max())
+            err = float(np.abs(got.astype(np.float64) - ref).max()) / top
+            assert math.isfinite(err) and err < 1e-3, f"{kernel} {name} ({n_in}x{n_out}, n={n_rows}): rel_err={err}"
+        print(f"  extra_quant_{name:6s}     dec(1,8) + pre(17) rel_err<1e-3 PASS")
+
+
+def _write_quant_qwen3moe_gguf(path):
+    """Synthesizes a 6-layer Q4_K/Q6_K qwen3moe GGUF with 8 experts, top-4 routing (so S2-MoE
+    top-2 self-speculation has k_override=2 < 4) for testing resident GPU-routed 1-CB fused MoE,
+    microbatched 3-GPU pipelined prefill, Prompt Lookup + S2-MoE self-spec, and shard-extract."""
+    r = np.random.default_rng(77777)
+    n_layers, n_embd, n_ff_exp = 6, 512, 256
+    heads, kv_heads, head_dim = 8, 1, 128
+    n_experts, n_experts_used = 8, 4
+    q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
+
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    b2u = {b: chr(c) for b, c in zip(bs, cs)}
+    tokens = [b2u[b] for b in range(256)] + ["ab", "<|im_start|>", "<|im_end|>", "<|endoftext|>"]
+    types = [1] * 257 + [3, 3, 3]
+    n_vocab = len(tokens)
+
+    w = GGUFWriter(path, "qwen3moe")
+    w.add_uint32("qwen3moe.block_count", n_layers)
+    w.add_uint32("qwen3moe.embedding_length", n_embd)
+    w.add_uint32("qwen3moe.feed_forward_length", n_ff_exp)
+    w.add_uint32("qwen3moe.expert_feed_forward_length", n_ff_exp)
+    w.add_uint32("qwen3moe.expert_count", n_experts)
+    w.add_uint32("qwen3moe.expert_used_count", n_experts_used)
+    w.add_uint32("qwen3moe.attention.head_count", heads)
+    w.add_uint32("qwen3moe.attention.head_count_kv", kv_heads)
+    w.add_uint32("qwen3moe.attention.key_length", head_dim)
+    w.add_uint32("qwen3moe.context_length", 256)
+    w.add_float32("qwen3moe.rope.freq_base", 10000000.0)
+    w.add_float32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_string("tokenizer.ggml.model", "gpt2")
+    w.add_string("tokenizer.ggml.pre", "qwen2")
+    w.add_token_list(tokens)
+    w.add_token_types(types)
+    w.add_array("tokenizer.ggml.merges", ["a b"])
+    w.add_bool("tokenizer.ggml.add_bos_token", False)
+    w.add_uint32("tokenizer.ggml.eos_token_id", 258)
+    w.add_string("tokenizer.chat_template", "<|im_start|>")
+
+    def f16(shape, scale=0.06):
+        return (r.standard_normal(shape) * scale).astype(np.float16)
+
+    def f32(shape, scale=0.1):
+        return (r.standard_normal(shape) * scale).astype(np.float32)
+
+    def f32_ones(n_len):
+        return (1.0 + r.standard_normal((n_len,)) * 0.05).astype(np.float32)
+
+    def q_tensor(name, shape, qtype, scale=0.06):
+        arr = (r.standard_normal(shape) * scale).astype(np.float32)
+        q = quants.quantize(arr, qtype)
+        w.add_tensor(name, q, raw_dtype=qtype)
+
+    w.add_tensor("token_embd.weight", f16((n_vocab, n_embd), 0.15))
+    w.add_tensor("output_norm.weight", f32_ones(n_embd))
+    w.add_tensor("output.weight", f16((n_vocab, n_embd), 0.25))
+    for l in range(n_layers):
+        p = f"blk.{l}."
+        w.add_tensor(p + "attn_norm.weight", f32_ones(n_embd))
+        w.add_tensor(p + "attn_q_norm.weight", f32_ones(head_dim))
+        w.add_tensor(p + "attn_k_norm.weight", f32_ones(head_dim))
+        w.add_tensor(p + "attn_q.weight", f16((q_dim, n_embd)))
+        w.add_tensor(p + "attn_k.weight", f16((kv_dim, n_embd)))
+        w.add_tensor(p + "attn_v.weight", f16((kv_dim, n_embd)))
+        w.add_tensor(p + "attn_output.weight", f16((n_embd, q_dim)))
+        w.add_tensor(p + "ffn_norm.weight", f32_ones(n_embd))
+        w.add_tensor(p + "ffn_gate_inp.weight", f32((n_experts, n_embd), 0.3))
+        # Mix Q4_K+Q6_K (layers 0-3, exact Qwen3-30B-A3B Q4_K_M hot path) and Q3_K+IQ4_XS (layers 4-5)
+        if l < 4:
+            q_tensor(p + "ffn_gate_exps.weight", (n_experts, n_ff_exp, n_embd), GGMLQuantizationType.Q4_K)
+            q_tensor(p + "ffn_up_exps.weight", (n_experts, n_ff_exp, n_embd), GGMLQuantizationType.Q4_K)
+            q_tensor(p + "ffn_down_exps.weight", (n_experts, n_embd, n_ff_exp), GGMLQuantizationType.Q6_K)
+        else:
+            q_tensor(p + "ffn_gate_exps.weight", (n_experts, n_ff_exp, n_embd), GGMLQuantizationType.Q3_K)
+            q_tensor(p + "ffn_up_exps.weight", (n_experts, n_ff_exp, n_embd), GGMLQuantizationType.Q3_K)
+            q_tensor(p + "ffn_down_exps.weight", (n_experts, n_embd, n_ff_exp), GGMLQuantizationType.IQ4_XS)
+
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def test_v04_moe_resident_spec_shard_e2e():
+    """End-to-end parity test for v0.4.0:
+    - blood_cpp shard-extract producing standalone trimmed shard GGUFs
+    - 3-stage resident GPU-routed 1-CB fused MoE (L1 GTT + L2 host RAM split) on Q4_K/Q6_K/Q3_K/IQ4_XS
+    - Microbatched 3-GPU pipelined prefill (> 32 tokens)
+    - Zero-GTT Prompt Lookup Decoding (--spec-pld) + S2-MoE self-speculation (--spec-self-k 3 --spec-self-top 2)
+    All must match single-node streaming MoE baseline token-for-token."""
+    srv_bin = "./llama-blood-server"
+    cli_bin = "./blood_cpp"
+    if not os.path.exists(srv_bin) or not os.path.exists(cli_bin):
+        print("  v04_moe_resident_spec_shard SKIP (missing binaries)")
+        return
+
+    msg_short = [{"role": "user", "content": "q4k fused moe parity"}]
+    # > 80 tokens so microbatched 3-GPU pipelined prefill runs 3+ chunks across all stages
+    msg_long = [{"role": "user", "content": ("alpha beta gamma delta epsilon zeta " * 3).strip()}]
+
+    with tempfile.TemporaryDirectory() as d:
+        full_path = os.path.join(d, "full_moe.gguf")
+        _write_quant_qwen3moe_gguf(full_path)
+        full_sz = os.path.getsize(full_path)
+
+        # 1. Extract 3 trimmed standalone shard GGUFs using blood_cpp shard-extract
+        sh0 = os.path.join(d, "shard0.gguf")
+        sh1 = os.path.join(d, "shard1.gguf")
+        sh2 = os.path.join(d, "shard2.gguf")
+        for out_p, ls, le in [(sh0, "0", "2"), (sh1, "2", "4"), (sh2, "4", "6")]:
+            r = subprocess.run([cli_bin, "shard-extract", full_path, out_p, ls, le], capture_output=True, text=True, timeout=60)
+            assert r.returncode == 0, f"shard-extract {ls}..{le} failed: {r.stderr}"
+            assert os.path.getsize(out_p) < full_sz * 0.55, f"shard {out_p} not trimmed: {os.path.getsize(out_p)} vs {full_sz}"
+
+        # 2. Single-node streaming MoE baseline (--expert-cache-mb 1 forces streaming W-TinyLFU)
+        p_base = _free_port()
+        pr_base = subprocess.Popen(
+            [srv_bin, full_path, "--port", str(p_base), "--ctx", "256", "--tail", "64",
+             "--agents", "1", "--kv-q8", "--expert-cache-mb", "1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_health(p_base, pr_base)
+            ref_short = _chat(p_base, msg_short, max_tokens=10, temperature=0.0)
+            ref_long = _chat(p_base, msg_long, max_tokens=10, temperature=0.0)
+            m_base = _metrics(p_base)
+            assert "llamacpp:moe_resident 0" in m_base, f"expected streaming baseline:\n{m_base}"
+        finally:
+            if pr_base.poll() is None:
+                pr_base.terminate()
+                pr_base.wait(timeout=10)
+
+        # 3. 3-stage resident GPU-routed 1-CB + PLD + S2-MoE self-spec on trimmed shard GGUFs
+        # --expert-cache-mb 3 --expert-ram-mb 64 forces L1 GTT + L2 zero-copy host RAM split per stage
+        p_coord, p_w1, h_w1, p_w2, h_w2 = (_free_port() for _ in range(5))
+        procs = []
+        try:
+            procs.append(subprocess.Popen(
+                [srv_bin, sh2, "--worker", "--layer-start", "4", "--layer-end", "6",
+                 "--port", str(p_w2), "--health-port", str(h_w2), "--ctx", "256", "--tail", "64",
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "3", "--expert-ram-mb", "64"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            procs.append(subprocess.Popen(
+                [srv_bin, sh1, "--worker", "--layer-start", "2", "--layer-end", "4",
+                 "--port", str(p_w1), "--health-port", str(h_w1), "--ctx", "256", "--tail", "64",
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "3", "--expert-ram-mb", "64"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            _wait_health(h_w1, procs[1])
+            _wait_health(h_w2, procs[0])
+            procs.append(subprocess.Popen(
+                [srv_bin, sh0, "--layer-start", "0", "--layer-end", "2",
+                 "--peers", f"127.0.0.1:{p_w1},127.0.0.1:{p_w2}",
+                 "--port", str(p_coord), "--ctx", "256", "--tail", "64",
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "3", "--expert-ram-mb", "64",
+                 "--spec-pld", "--spec-pld-k", "4", "--spec-self-k", "3", "--spec-self-top", "2"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            _wait_health(p_coord, procs[2])
+
+            got_short = _chat(p_coord, msg_short, max_tokens=10, temperature=0.0)
+            got_long = _chat(p_coord, msg_long, max_tokens=10, temperature=0.0)
+            m_res = _metrics(p_coord)
+            assert "llamacpp:moe_resident 1" in m_res, f"expected resident 1-CB:\n{m_res}"
+            assert "llamacpp:speculative_drafted_total" in m_res, f"missing spec metrics:\n{m_res}"
+            assert got_short == ref_short, f"v04 short mismatch: got={got_short!r} ref={ref_short!r}"
+            assert got_long == ref_long, f"v04 long (microbatch PP) mismatch: got={got_long!r} ref={ref_long!r}"
+            print("  v04_moe_resident_spec  shards=trimmed resident_1cb=1 microbatch_pp=exact pld+s2_moe=exact PASS")
+        except Exception:
+            for idx, pr in enumerate(procs):
+                pr.terminate()
+                try:
+                    _, err = pr.communicate(timeout=5)
+                    sys.stderr.write(f"--- v04 proc {idx} stderr ---\n{err.decode('utf-8', 'replace')}\n")
+                except Exception:
+                    pass
+            raise
+        finally:
+            for pr in procs:
+                if pr.poll() is None:
+                    pr.terminate()
+                    try:
+                        pr.wait(timeout=5)
+                    except Exception:
+                        pr.kill()
+
+
 def main():
-    print("Vulkan extras suite (Q8 KV + BERT + batched BERT + UnigramTokenizer + 3-stage fabric + MoE + speculative):")
+    print("Vulkan extras suite (Q8 KV + extra quants + BERT + Unigram + 3-stage fabric + MoE resident 1-CB + PLD/S2-MoE + shard-extract):")
     test_kv_q8()
+    test_extra_quants()
     test_bert_kernels()
     test_bert_batch_kernels()
     test_unigram_tokenizer()
     test_fabric_pipeline_e2e()
     test_qwen3moe_fabric_e2e()
     test_speculative_decoding_e2e()
+    test_v04_moe_resident_spec_shard_e2e()
     print("PASS")
 
 

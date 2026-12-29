@@ -34,15 +34,18 @@ compile_one swiglu         ops.comp -DOP_SWIGLU
 compile_one add            ops.comp -DOP_ADD
 compile_one argmax         ops.comp -DOP_ARGMAX
 
-# Decode matmul kernels (21)
+# Decode matmul kernels (30 + 10 prefill)
 for spec in \
-    "q4_0 FMT_Q4_0 512" \
-    "q4_1 FMT_Q4_1 512" \
-    "q4_K FMT_Q4_K 256" \
-    "q6_K FMT_Q6_K 256" \
-    "q8_0 FMT_Q8_0 256" \
-    "f16  FMT_F16  256" \
-    "bf16 FMT_BF16 256"
+    "q4_0   FMT_Q4_0   512" \
+    "q4_1   FMT_Q4_1   512" \
+    "q4_K   FMT_Q4_K   256" \
+    "q6_K   FMT_Q6_K   256" \
+    "q8_0   FMT_Q8_0   256" \
+    "f16    FMT_F16    256" \
+    "bf16   FMT_BF16   256" \
+    "q2_K   FMT_Q2_K   256" \
+    "q3_K   FMT_Q3_K   256" \
+    "iq4_xs FMT_IQ4_XS 256"
 do
     read -r fname fdef r8t <<< "$spec"
     compile_one "mul_mm_dec_${fname}_r1"  matmul_dec.comp "-D${fdef}" -DM_ROWS=1  -DOUT_TILE=4  -DTHREADS=128
@@ -70,12 +73,25 @@ compile_one "attn_tail_b8_r8_d128"    attn.comp -DOP_ATTN_TAIL    -DB_VAL=8 -DR_
 compile_one "attn_tail_b16_r8_d128"   attn.comp -DOP_ATTN_TAIL    -DB_VAL=16 -DR_VAL=8 -DD_VAL=128
 compile_one "attn_prefill_r8_d128"    attn.comp -DOP_ATTN_PREFILL           -DR_VAL=8 -DD_VAL=128
 
-# MoE kernels (5)
+# MoE kernels (18: router + topk + 6 fused gate_up_swiglu + 6 fused down_reduce + 4 streaming)
 compile_one moe_router_f32       moe.comp -DOP_MOE_ROUTER_F32
+compile_one moe_topk_softmax     moe.comp -DOP_MOE_TOPK_SOFTMAX
 compile_one moe_reduce_k         moe.comp -DOP_MOE_REDUCE_K
 compile_one moe_gather_rows      moe.comp -DOP_MOE_GATHER_ROWS
 compile_one moe_scatter_add_rows moe.comp -DOP_MOE_SCATTER_ADD_ROWS
 compile_one moe_zero             moe.comp -DOP_MOE_ZERO
+for spec in \
+    "q4_K   FMT_Q4_K" \
+    "q6_K   FMT_Q6_K" \
+    "q3_K   FMT_Q3_K" \
+    "q2_K   FMT_Q2_K" \
+    "iq4_xs FMT_IQ4_XS" \
+    "f16    FMT_F16"
+do
+    read -r fname fdef <<< "$spec"
+    compile_one "moe_gate_up_swiglu_${fname}" moe.comp -DOP_MOE_GATE_UP_SWIGLU "-D${fdef}"
+    compile_one "moe_down_reduce_${fname}"    moe.comp -DOP_MOE_DOWN_REDUCE    "-D${fdef}"
+done
 
 # BERT / XLM-RoBERTa encoder kernels (9)
 compile_one bert_embed_add       bert.comp -DOP_BERT_EMBED_ADD

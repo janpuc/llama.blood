@@ -73,6 +73,14 @@ pub struct Engine {
     pub draft_shared: Vec<u32> = []
     /// Draft lookahead tokens per target verification step.
     pub draft_k: u32 = 4
+    /// Enable zero-GTT Prompt Lookup Decoding (n-gram match in shared context).
+    pub spec_pld: bool = false
+    /// Max tokens drafted per step by Prompt Lookup Decoding.
+    pub spec_pld_k: u32 = 4
+    /// S2-MoE self-speculation lookahead (0 = disabled).
+    pub spec_self_k: u32 = 0
+    /// Active experts used during S2-MoE self-speculative drafting (e.g. 2 of 128).
+    pub spec_self_top: u32 = 2
     /// Cumulative speculative decoding counters.
     pub spec_drafted: u64 = 0
     pub spec_accepted: u64 = 0
@@ -276,7 +284,8 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
             sole_idx = i
         }
     }
-    if active_count == 1 && en.draft is .Some(_) && en.gens[sole_idx].sampler is .None && en.gens[sole_idx].fed == 0 {
+    let spec_on = en.draft is .Some(_) || en.spec_pld || (en.spec_self_k > 0 && en.gr.is_moe)
+    if active_count == 1 && spec_on && en.gens[sole_idx].sampler is .None && en.gens[sole_idx].fed == 0 {
         let pos0 = en.gr.prefix_len.to_u64()
         let max_p = en.gr.max_prefix.to_u64()
         let base_len = en.shared.len()
@@ -316,9 +325,47 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
     }
 }
 
-/// Speculative decoding step for a single greedy request: drafts up to `draft_k` tokens locally
-/// on `en.draft`, verifies `[cur_tok, d_1..d_k]` in one parallel target pass (one fabric hop),
-/// truncates both KV caches to the exact accepted prefix, and emits all accepted tokens.
+/// Zero-GTT Prompt Lookup Decoding: searches `ctx` backwards for the longest suffix match
+/// ending in `cur_tok` (4-gram down to 2-gram) and drafts up to `max_k` following tokens.
+priv fn pld_draft(ctx: [u32], cur_tok: u32, max_k: u64, tok: bcpp.Tokenizer) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = ctx.len()
+    if max_k == 0 || n < 2 { return out }
+    for ng in [4u64, 3u64, 2u64] {
+        if n + 1 < ng { continue }
+        let pref = ng - 1
+        if n <= pref { continue }
+        let start = n - pref
+        let pos = start
+        while pos > 0 {
+            pos -= 1
+            let ok = true
+            for j in 0u64..pref {
+                if ctx[pos + j] != ctx[n - pref + j] {
+                    ok = false
+                    break
+                }
+            }
+            if ok && ctx[pos + pref] == cur_tok {
+                let copy_at = pos + ng
+                let take = std.num.min(max_k, n - copy_at)
+                for k in 0u64..take {
+                    let dt = ctx[copy_at + k]
+                    out.push(dt)
+                    if tok.is_eog(dt) { break }
+                }
+                if !out.is_empty() { return out }
+            }
+        }
+    }
+    out
+}
+
+/// Speculative decoding step for a single greedy request:
+/// 1. Prompt Lookup Decoding (`--spec-pld`, 0 GTT cost) if an n-gram matches in context.
+/// 2. External `--draft-model` if configured.
+/// 3. S2-MoE Top-K self-speculation (`--spec-self-k`, 0 GTT cost) using reduced active experts.
+/// Verifies `[cur_tok, d_1..d_k]` in one parallel target pass and emits 100% exact greedy tokens.
 priv fn Engine.compute_speculative(mut en: Engine, gi: u64) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     let cur_tok = if en.gens[gi].reply.made == 0 {
         en.gens[gi].prompt[en.gens[gi].prompt.len() - 1]
@@ -328,48 +375,68 @@ priv fn Engine.compute_speculative(mut en: Engine, gi: u64) needs { bcpp.GpuSys,
     let pos0 = en.gr.prefix_len
     let room = (en.gr.max_prefix - pos0).to_u64()
     let rem = en.gens[gi].limit.to_u64() - en.gens[gi].reply.made
-    let max_k = en.draft_k.to_u64()
+    let cap_k: u64 = 15
     if room > 1 {
-        max_k = std.num.min(max_k, room - 1)
+        cap_k = std.num.min(cap_k, room - 1)
     } else {
-        max_k = 0
+        cap_k = 0
     }
     if rem > 1 {
-        max_k = std.num.min(max_k, rem - 1)
+        cap_k = std.num.min(cap_k, rem - 1)
     } else {
-        max_k = 0
+        cap_k = 0
     }
-    if max_k > 15 { max_k = 15 }
 
     let draft_toks: Vec<u32> = []
-    if std.mem.take(mut en.draft) is .Some(dgr) {
-        try {
-            dgr.wake()?
-            let keep = std.num.min(common_prefix(en.draft_shared, en.shared), dgr.prefix_len.to_u64())
-            dgr.truncate_local(keep.to_u32())?
-            if keep < en.shared.len() {
-                dgr.prefill(en.shared.view_of()[keep..en.shared.len()])?
-            }
-            let d_in = cur_tok
-            for _j in 0u64..max_k {
-                let pred = dgr.verify_prefill([d_in])?
-                let dt = pred[0]
-                draft_toks.push(dt)
-                d_in = dt
-                if en.host.tok.is_eog(dt) { break }
-            }
-            en.draft = .Some(move dgr)
-        } catch {
-            err => {
+    if en.spec_pld && cap_k > 0 {
+        let pld_k = std.num.min(cap_k, en.spec_pld_k.to_u64())
+        draft_toks = pld_draft(en.shared, cur_tok, pld_k, en.host.tok)
+    }
+
+    if draft_toks.is_empty() && cap_k > 0 {
+        let max_k = std.num.min(cap_k, en.draft_k.to_u64())
+        if std.mem.take(mut en.draft) is .Some(dgr) {
+            try {
+                dgr.wake()?
+                let keep = std.num.min(common_prefix(en.draft_shared, en.shared), dgr.prefix_len.to_u64())
+                dgr.truncate_local(keep.to_u32())?
+                if keep < en.shared.len() {
+                    dgr.prefill(en.shared.view_of()[keep..en.shared.len()])?
+                }
+                let d_in = cur_tok
+                for _j in 0u64..max_k {
+                    let pred = dgr.verify_prefill([d_in])?
+                    let dt = pred[0]
+                    draft_toks.push(dt)
+                    d_in = dt
+                    if en.host.tok.is_eog(dt) { break }
+                }
                 en.draft = .Some(move dgr)
-                fail err
+            } catch {
+                err => {
+                    en.draft = .Some(move dgr)
+                    fail err
+                }
             }
         }
     }
 
+    if draft_toks.is_empty() && cap_k > 0 && en.spec_self_k > 0 && en.gr.is_moe {
+        let self_k = std.num.min(cap_k, en.spec_self_k.to_u64())
+        let d_in = cur_tok
+        for _j in 0u64..self_k {
+            let pred = en.gr.verify_prefill_k([d_in], en.spec_self_top)?
+            let dt = pred[0]
+            draft_toks.push(dt)
+            d_in = dt
+            if en.host.tok.is_eog(dt) { break }
+        }
+        en.gr.truncate(pos0)?
+    }
+
     let verify_in: Vec<u32> = [cur_tok]
     for dt in draft_toks { verify_in.push(dt) }
-    let target_preds = en.gr.verify_prefill(verify_in)?
+    let target_preds = en.gr.verify_prefill_k(verify_in, 0u32)?
 
     let accepted: u64 = 0
     while accepted < draft_toks.len() && draft_toks[accepted] == target_preds[accepted] {

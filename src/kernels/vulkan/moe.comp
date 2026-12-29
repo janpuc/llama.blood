@@ -3,11 +3,11 @@
 #include "common.glsl"
 
 // Mixture-of-Experts (Qwen3-MoE / A3B) Vulkan compute kernels:
-// - moe_router_f32:       [n_rows, n_experts] = xn [n_rows, n_embd] * W_gate_inp^T [n_experts, n_embd]
-// - moe_reduce_k:         out [n_embd] = sum_{k=0..K-1} w[k] * tmp[k, n_embd]
-// - moe_gather_rows:      dst [m, n_embd] = src[row_ids[i], :]
-// - moe_scatter_add_rows: dst[row_ids[i], :] += weights[i] * src[i, :]
-// - moe_zero:             buf[0..count] = 0.0
+// - moe_router_f32:       [n_rows, n_experts] = xn [n_rows, n_embd] * W_gate_inp^T
+// - moe_topk_softmax:     GPU-side softmax + top-K selection + renormalization (0 CPU readbacks)
+// - moe_gate_up_swiglu_*: Fused indirect gate + up + SiLU(gate)*up for all K active experts
+// - moe_down_reduce_*:    Fused indirect down + weighted sum across all K experts (0 moe_tmp)
+// - moe_reduce_k / moe_gather_rows / moe_scatter_add_rows / moe_zero (streaming fallback)
 
 #if defined(OP_MOE_ROUTER_F32)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -44,6 +44,526 @@ void main() {
     } else if (tid == 0u) {
         F32Buf(pc.ptr[2] + (uint64_t(row) * uint64_t(n_experts) + uint64_t(e)) * 4ul).v[0] = s;
     }
+}
+#endif
+
+#if defined(OP_MOE_TOPK_SOFTMAX)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+shared float s_vals[512];
+shared float s_red[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint n_experts = pc.u[0];
+    uint k_used = pc.u[1];
+
+    uint64_t in_base = pc.ptr[0] + uint64_t(row) * uint64_t(n_experts) * 4ul;
+    float local_max = -FLT_MAX_VAL;
+    for (uint e = tid; e < n_experts; e += 128u) {
+        float v = ROF32Buf(in_base + uint64_t(e) * 4ul).v[0];
+        s_vals[e] = v;
+        if (v > local_max) local_max = v;
+    }
+    float sg_max = subgroupMax(local_max);
+    if (subgroupElect()) s_red[gl_SubgroupID] = sg_max;
+    barrier();
+    if (tid == 0u) {
+        float m = -FLT_MAX_VAL;
+        for (uint sg = 0u; sg < gl_NumSubgroups; sg++) m = max(m, s_red[sg]);
+        s_red[0] = m;
+    }
+    barrier();
+    float max_v = s_red[0];
+
+    float local_sum = 0.0;
+    for (uint e = tid; e < n_experts; e += 128u) {
+        float p = exp(s_vals[e] - max_v);
+        s_vals[e] = p;
+        local_sum += p;
+    }
+    float sg_sum = subgroupAdd(local_sum);
+    if (subgroupElect()) s_red[gl_SubgroupID] = sg_sum;
+    barrier();
+
+    if (tid == 0u) {
+        float sum_e = 0.0;
+        for (uint sg = 0u; sg < gl_NumSubgroups; sg++) sum_e += s_red[sg];
+        uint64_t id_base = pc.ptr[1] + uint64_t(row) * uint64_t(k_used) * 4ul;
+        uint64_t w_base  = pc.ptr[2] + uint64_t(row) * uint64_t(k_used) * 4ul;
+        uint picked[16];
+        float picked_p[16];
+        float norm_sum = 0.0;
+        for (uint k = 0u; k < k_used; k++) {
+            uint best_e = 0u;
+            float best_p = -1.0;
+            for (uint e = 0u; e < n_experts; e++) {
+                float p = s_vals[e];
+                if (p > best_p) {
+                    best_p = p;
+                    best_e = e;
+                }
+            }
+            s_vals[best_e] = -2.0;
+            float pn = (sum_e > 0.0) ? (best_p / sum_e) : 0.0;
+            picked[k] = best_e;
+            picked_p[k] = pn;
+            norm_sum += pn;
+        }
+        float inv_norm = (norm_sum > 0.0) ? (1.0 / norm_sum) : (1.0 / float(k_used));
+        for (uint k = 0u; k < k_used; k++) {
+            U32Buf(id_base + uint64_t(k) * 4ul).v[0] = picked[k];
+            F32Buf(w_base + uint64_t(k) * 4ul).v[0] = (norm_sum > 0.0) ? (picked_p[k] * inv_norm) : inv_norm;
+        }
+    }
+}
+#endif
+
+#if defined(OP_MOE_GATE_UP_SWIGLU) || defined(OP_MOE_DOWN_REDUCE)
+vec4 moe_u32_to_u8_vec4(uint u) {
+    return vec4(float(u & 255u), float((u >> 8u) & 255u), float((u >> 16u) & 255u), float((u >> 24u) & 255u));
+}
+
+void moe_q4k_scale_min(uint sc0, uint sc1, uint sc2, uint j, out uint ls, out uint lm) {
+    if (j < 4u) {
+        ls = (sc0 >> (8u * j)) & 63u;
+        lm = (sc1 >> (8u * j)) & 63u;
+    } else {
+        uint j2 = j - 4u;
+        uint b0 = (sc0 >> (8u * j2)) & 0xFFu;
+        uint b1 = (sc1 >> (8u * j2)) & 0xFFu;
+        uint b2 = (sc2 >> (8u * j2)) & 0xFFu;
+        ls = (b2 & 15u) | ((b0 >> 6u) << 4u);
+        lm = (b2 >> 4u) | ((b1 >> 6u) << 4u);
+    }
+}
+
+void moe_decode8_fmt(uint64_t row, uint k, uint part, out float w[8]) {
+#if defined(FMT_Q4_K)
+    decode8_q4_K(row, k, part, w);
+#elif defined(FMT_Q6_K)
+    decode8_q6_K(row, k, part, w);
+#elif defined(FMT_Q3_K)
+    decode8_q3_K(row, k, part, w);
+#elif defined(FMT_Q2_K)
+    decode8_q2_K(row, k, part, w);
+#elif defined(FMT_IQ4_XS)
+    decode8_iq4_xs(row, k, part, w);
+#elif defined(FMT_F16)
+    decode8_f16(row, k, part, w);
+#endif
+}
+#endif
+
+#if defined(OP_MOE_GATE_UP_SWIGLU)
+// Fused indirect gate + up + SiLU(gate) * up across all K active experts and n_rows tokens.
+// Grid: [n_ff_exp / 4, k_used, n_rows], local_size_x = 128 (2 Vega 11 wave64s, 4 output rows/WG).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+shared float red_g[128];
+shared float red_u[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint k_idx = gl_WorkGroupID.y;
+    uint r_idx = gl_WorkGroupID.z;
+    uint n_embd = pc.u[0];
+    uint n_ff_exp = pc.u[1];
+    uint k_used = pc.u[2];
+    uint rb_gate = pc.u[3];
+    uint rb_up = pc.u[4];
+
+    uint eid = ROU32Buf(pc.ptr[3] + uint64_t(r_idx * k_used + k_idx) * 4ul).v[0];
+    uint64_t gate_mat = ROU64Buf(pc.ptr[0] + uint64_t(eid) * 8ul).v[0];
+    uint64_t up_mat   = ROU64Buf(pc.ptr[1] + uint64_t(eid) * 8ul).v[0];
+    uint64_t x_base   = pc.ptr[2] + uint64_t(r_idx) * uint64_t(n_embd) * 4ul;
+    uint64_t act_base = pc.ptr[4] + uint64_t((r_idx * k_used + k_idx) * n_ff_exp) * 4ul;
+
+#if defined(FMT_Q4_K)
+    uint half_id = tid >> 6u;
+    uint lane = tid & 63u;
+    uint blk_id = lane >> 4u;
+    uint sub16 = lane & 15u;
+    uint n_blocks = n_embd >> 8u;
+    uint row0 = gl_WorkGroupID.x * 4u + half_id * 2u;
+
+    uint64_t g0_base = gate_mat + uint64_t(row0) * uint64_t(rb_gate);
+    uint64_t g1_base = g0_base + uint64_t(rb_gate);
+    uint64_t u0_base = up_mat + uint64_t(row0) * uint64_t(rb_up);
+    uint64_t u1_base = u0_base + uint64_t(rb_up);
+
+    uint pair = sub16 >> 2u;
+    uint q4 = sub16 & 3u;
+    uint off8 = q4 * 8u;
+    uint j_lo = 2u * pair;
+    uint j_hi = j_lo + 1u;
+    uint x_off_lo = 32u * j_lo + off8;
+    uint x_off_hi = 32u * j_hi + off8;
+    uint64_t qs_lane_off = 16ul + uint64_t(sub16) * 8ul;
+
+    float ga0 = 0.0, ga1 = 0.0;
+    float ua0 = 0.0, ua1 = 0.0;
+
+    for (uint k_blk = blk_id; k_blk < n_blocks; k_blk += 4u) {
+        uint k0 = k_blk << 8u;
+        ROVec4Buf xrl = ROVec4Buf(x_base + uint64_t(k0 + x_off_lo) * 4ul);
+        ROVec4Buf xrh = ROVec4Buf(x_base + uint64_t(k0 + x_off_hi) * 4ul);
+        vec4 xl0 = xrl.v[0], xl1 = xrl.v[1];
+        vec4 xh0 = xrh.v[0], xh1 = xrh.v[1];
+        float sx_lo = dot(xl0 + xl1, vec4(1.0));
+        float sx_hi = dot(xh0 + xh1, vec4(1.0));
+
+        uint64_t bo = uint64_t(k_blk) * 144ul;
+        uvec2 qg0 = ROUVec2Buf(g0_base + bo + qs_lane_off).v[0];
+        uvec2 qg1 = ROUVec2Buf(g1_base + bo + qs_lane_off).v[0];
+        uvec2 qu0 = ROUVec2Buf(u0_base + bo + qs_lane_off).v[0];
+        uvec2 qu1 = ROUVec2Buf(u1_base + bo + qs_lane_off).v[0];
+
+        uvec4 hg0, hg1, hu0, hu1;
+        if (gl_SubgroupSize >= 16u) {
+            if (sub16 == 0u) {
+                hg0 = ROUVec4Buf(g0_base + bo).v[0];
+                hg1 = ROUVec4Buf(g1_base + bo).v[0];
+                hu0 = ROUVec4Buf(u0_base + bo).v[0];
+                hu1 = ROUVec4Buf(u1_base + bo).v[0];
+            }
+            uint leader = gl_SubgroupInvocationID & ~15u;
+            hg0 = uvec4(subgroupShuffle(hg0.x, leader), subgroupShuffle(hg0.y, leader), subgroupShuffle(hg0.z, leader), subgroupShuffle(hg0.w, leader));
+            hg1 = uvec4(subgroupShuffle(hg1.x, leader), subgroupShuffle(hg1.y, leader), subgroupShuffle(hg1.z, leader), subgroupShuffle(hg1.w, leader));
+            hu0 = uvec4(subgroupShuffle(hu0.x, leader), subgroupShuffle(hu0.y, leader), subgroupShuffle(hu0.z, leader), subgroupShuffle(hu0.w, leader));
+            hu1 = uvec4(subgroupShuffle(hu1.x, leader), subgroupShuffle(hu1.y, leader), subgroupShuffle(hu1.z, leader), subgroupShuffle(hu1.w, leader));
+        } else {
+            hg0 = ROUVec4Buf(g0_base + bo).v[0];
+            hg1 = ROUVec4Buf(g1_base + bo).v[0];
+            hu0 = ROUVec4Buf(u0_base + bo).v[0];
+            hu1 = ROUVec4Buf(u1_base + bo).v[0];
+        }
+
+        // Gate row 0
+        {
+            vec2 dm = unpackHalf2x16(hg0.x);
+            uint ls_lo, lm_lo, ls_hi, lm_hi;
+            moe_q4k_scale_min(hg0.y, hg0.z, hg0.w, j_lo, ls_lo, lm_lo);
+            moe_q4k_scale_min(hg0.y, hg0.z, hg0.w, j_hi, ls_hi, lm_hi);
+            float sq_lo = dot(xl0, moe_u32_to_u8_vec4(qg0.x & 0x0F0F0F0Fu)) + dot(xl1, moe_u32_to_u8_vec4(qg0.y & 0x0F0F0F0Fu));
+            float sq_hi = dot(xh0, moe_u32_to_u8_vec4((qg0.x >> 4u) & 0x0F0F0F0Fu)) + dot(xh1, moe_u32_to_u8_vec4((qg0.y >> 4u) & 0x0F0F0F0Fu));
+            ga0 += fma(dm.x * float(ls_lo), sq_lo, -dm.y * float(lm_lo) * sx_lo)
+                 + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
+        }
+        // Gate row 1
+        {
+            vec2 dm = unpackHalf2x16(hg1.x);
+            uint ls_lo, lm_lo, ls_hi, lm_hi;
+            moe_q4k_scale_min(hg1.y, hg1.z, hg1.w, j_lo, ls_lo, lm_lo);
+            moe_q4k_scale_min(hg1.y, hg1.z, hg1.w, j_hi, ls_hi, lm_hi);
+            float sq_lo = dot(xl0, moe_u32_to_u8_vec4(qg1.x & 0x0F0F0F0Fu)) + dot(xl1, moe_u32_to_u8_vec4(qg1.y & 0x0F0F0F0Fu));
+            float sq_hi = dot(xh0, moe_u32_to_u8_vec4((qg1.x >> 4u) & 0x0F0F0F0Fu)) + dot(xh1, moe_u32_to_u8_vec4((qg1.y >> 4u) & 0x0F0F0F0Fu));
+            ga1 += fma(dm.x * float(ls_lo), sq_lo, -dm.y * float(lm_lo) * sx_lo)
+                 + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
+        }
+        // Up row 0
+        {
+            vec2 dm = unpackHalf2x16(hu0.x);
+            uint ls_lo, lm_lo, ls_hi, lm_hi;
+            moe_q4k_scale_min(hu0.y, hu0.z, hu0.w, j_lo, ls_lo, lm_lo);
+            moe_q4k_scale_min(hu0.y, hu0.z, hu0.w, j_hi, ls_hi, lm_hi);
+            float sq_lo = dot(xl0, moe_u32_to_u8_vec4(qu0.x & 0x0F0F0F0Fu)) + dot(xl1, moe_u32_to_u8_vec4(qu0.y & 0x0F0F0F0Fu));
+            float sq_hi = dot(xh0, moe_u32_to_u8_vec4((qu0.x >> 4u) & 0x0F0F0F0Fu)) + dot(xh1, moe_u32_to_u8_vec4((qu0.y >> 4u) & 0x0F0F0F0Fu));
+            ua0 += fma(dm.x * float(ls_lo), sq_lo, -dm.y * float(lm_lo) * sx_lo)
+                 + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
+        }
+        // Up row 1
+        {
+            vec2 dm = unpackHalf2x16(hu1.x);
+            uint ls_lo, lm_lo, ls_hi, lm_hi;
+            moe_q4k_scale_min(hu1.y, hu1.z, hu1.w, j_lo, ls_lo, lm_lo);
+            moe_q4k_scale_min(hu1.y, hu1.z, hu1.w, j_hi, ls_hi, lm_hi);
+            float sq_lo = dot(xl0, moe_u32_to_u8_vec4(qu1.x & 0x0F0F0F0Fu)) + dot(xl1, moe_u32_to_u8_vec4(qu1.y & 0x0F0F0F0Fu));
+            float sq_hi = dot(xh0, moe_u32_to_u8_vec4((qu1.x >> 4u) & 0x0F0F0F0Fu)) + dot(xh1, moe_u32_to_u8_vec4((qu1.y >> 4u) & 0x0F0F0F0Fu));
+            ua1 += fma(dm.x * float(ls_lo), sq_lo, -dm.y * float(lm_lo) * sx_lo)
+                 + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
+        }
+    }
+
+    if (gl_SubgroupSize == 64u) {
+        float g0 = subgroupAdd(ga0);
+        float g1 = subgroupAdd(ga1);
+        float u0 = subgroupAdd(ua0);
+        float u1 = subgroupAdd(ua1);
+        if (lane == 0u) {
+            float a0 = (g0 / (1.0 + exp(-g0))) * u0;
+            float a1 = (g1 / (1.0 + exp(-g1))) * u1;
+            Vec2Buf(act_base + uint64_t(row0) * 4ul).v[0] = vec2(a0, a1);
+        }
+    } else {
+        uint sg_per_half = 64u / gl_SubgroupSize;
+        uint sg_in_half = lane / gl_SubgroupSize;
+        float g0 = subgroupAdd(ga0), g1 = subgroupAdd(ga1);
+        float u0 = subgroupAdd(ua0), u1 = subgroupAdd(ua1);
+        if (subgroupElect()) {
+            uint base = (half_id * sg_per_half + sg_in_half) * 2u;
+            red_g[base + 0u] = g0; red_g[base + 1u] = g1;
+            red_u[base + 0u] = u0; red_u[base + 1u] = u1;
+        }
+        barrier();
+        if (lane < 2u) {
+            float tg = 0.0, tu = 0.0;
+            uint hbase = half_id * sg_per_half * 2u + lane;
+            for (uint i = 0u; i < sg_per_half; i++) {
+                tg += red_g[hbase + i * 2u];
+                tu += red_u[hbase + i * 2u];
+            }
+            F32Buf(act_base + uint64_t(row0 + lane) * 4ul).v[0] = (tg / (1.0 + exp(-tg))) * tu;
+        }
+    }
+#else
+    // General format path (Q6_K, Q3_K, Q2_K, IQ4_XS, F16): 4 output rows x 32 threads/row.
+    uint col_local = tid >> 5u;
+    uint sub = tid & 31u;
+    uint col = gl_WorkGroupID.x * 4u + col_local;
+    uint64_t g_row = gate_mat + uint64_t(col) * uint64_t(rb_gate);
+    uint64_t u_row = up_mat + uint64_t(col) * uint64_t(rb_up);
+    uint part = sub & 3u;
+    uint blk_off = (sub >> 2u) * 32u;
+
+    float ga = 0.0, ua = 0.0;
+    for (uint k0 = 0u; k0 < n_embd; k0 += 256u) {
+        uint kb = k0 + blk_off;
+        float wg[8], wu[8];
+        moe_decode8_fmt(g_row, kb, part, wg);
+        moe_decode8_fmt(u_row, kb, part, wu);
+        ROVec4Buf xr = ROVec4Buf(x_base + uint64_t(kb + 8u * part) * 4ul);
+        vec4 x0 = xr.v[0], x1 = xr.v[1];
+        ga += dot(x0, vec4(wg[0], wg[1], wg[2], wg[3])) + dot(x1, vec4(wg[4], wg[5], wg[6], wg[7]));
+        ua += dot(x0, vec4(wu[0], wu[1], wu[2], wu[3])) + dot(x1, vec4(wu[4], wu[5], wu[6], wu[7]));
+    }
+    red_g[tid] = ga;
+    red_u[tid] = ua;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (sub < s) {
+            red_g[tid] += red_g[tid + s];
+            red_u[tid] += red_u[tid + s];
+        }
+        barrier();
+    }
+    if (sub == 0u) {
+        float g = red_g[tid];
+        float u = red_u[tid];
+        F32Buf(act_base + uint64_t(col) * 4ul).v[0] = (g / (1.0 + exp(-g))) * u;
+    }
+#endif
+}
+#endif
+
+#if defined(OP_MOE_DOWN_REDUCE)
+// Fused indirect down projection + weighted sum across all K active experts (0 moe_tmp traffic).
+// Grid: [n_embd / 4, n_rows, 1], local_size_x = 128 (2 Vega 11 wave64s, 4 output rows/WG).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+shared float red_d[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r_idx = gl_WorkGroupID.y;
+    uint n_ff_exp = pc.u[0];
+    uint n_embd = pc.u[1];
+    uint k_used = pc.u[2];
+    uint rb_down = pc.u[3];
+
+    uint64_t ids_base = pc.ptr[2] + uint64_t(r_idx * k_used) * 4ul;
+    uint64_t w_base   = pc.ptr[3] + uint64_t(r_idx * k_used) * 4ul;
+    uint64_t act_base = pc.ptr[1] + uint64_t(r_idx * k_used * n_ff_exp) * 4ul;
+    uint64_t out_base = pc.ptr[4] + uint64_t(r_idx) * uint64_t(n_embd) * 4ul;
+
+#if defined(FMT_Q6_K) || defined(FMT_Q4_K)
+    uint half_id = tid >> 6u;
+    uint lane = tid & 63u;
+    uint blk_id = lane >> 4u;
+    uint sub16 = lane & 15u;
+    uint n_blocks = n_ff_exp >> 8u;
+    uint row0 = gl_WorkGroupID.x * 4u + half_id * 2u;
+    uint64_t row_off0 = uint64_t(row0) * uint64_t(rb_down);
+    uint64_t row_off1 = row_off0 + uint64_t(rb_down);
+
+#if defined(FMT_Q4_K)
+    uint pair = sub16 >> 2u;
+    uint q4 = sub16 & 3u;
+    uint off8 = q4 * 8u;
+    uint j_lo = 2u * pair;
+    uint j_hi = j_lo + 1u;
+    uint x_off_lo = 32u * j_lo + off8;
+    uint x_off_hi = 32u * j_hi + off8;
+    uint64_t qs_lane_off = 16ul + uint64_t(sub16) * 8ul;
+#else
+    uint h = sub16 >> 3u;
+    uint r6 = sub16 & 7u;
+    uint s_lo = r6 >> 2u;
+    uint s_hi = s_lo + 2u;
+    uint q4 = r6 & 3u;
+    uint off8 = q4 * 8u;
+    uint half16 = q4 >> 1u;
+    uint hsh_lo = 2u * s_lo;
+    uint hsh_hi = 2u * s_hi;
+    uint x_off_lo = 128u * h + 32u * s_lo + off8;
+    uint x_off_hi = 128u * h + 32u * s_hi + off8;
+    uint64_t ql_lane_off = uint64_t(sub16) * 8ul;
+    uint64_t qh_lane_off = 128ul + uint64_t(32u * h + off8);
+    uint64_t sc_lo_off = 192ul + uint64_t(8u * h + 2u * s_lo + half16);
+    uint64_t sc_hi_off = 192ul + uint64_t(8u * h + 2u * s_hi + half16);
+#endif
+
+    float tot0 = 0.0;
+    float tot1 = 0.0;
+
+    for (uint k_idx = 0u; k_idx < k_used; k_idx++) {
+        uint eid = ROU32Buf(ids_base + uint64_t(k_idx) * 4ul).v[0];
+        float wk = ROF32Buf(w_base + uint64_t(k_idx) * 4ul).v[0];
+        uint64_t mat = ROU64Buf(pc.ptr[0] + uint64_t(eid) * 8ul).v[0];
+        uint64_t w0_base = mat + row_off0;
+        uint64_t w1_base = mat + row_off1;
+        uint64_t x_base = act_base + uint64_t(k_idx * n_ff_exp) * 4ul;
+
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        for (uint k_blk = blk_id; k_blk < n_blocks; k_blk += 4u) {
+            uint k0 = k_blk << 8u;
+            ROVec4Buf xrl = ROVec4Buf(x_base + uint64_t(k0 + x_off_lo) * 4ul);
+            ROVec4Buf xrh = ROVec4Buf(x_base + uint64_t(k0 + x_off_hi) * 4ul);
+            vec4 xl0 = xrl.v[0], xl1 = xrl.v[1];
+            vec4 xh0 = xrh.v[0], xh1 = xrh.v[1];
+            float sx_lo = dot(xl0 + xl1, vec4(1.0));
+            float sx_hi = dot(xh0 + xh1, vec4(1.0));
+
+#if defined(FMT_Q4_K)
+            uint64_t b0 = w0_base + uint64_t(k_blk) * 144ul;
+            uint64_t b1 = w1_base + uint64_t(k_blk) * 144ul;
+            uvec2 qa = ROUVec2Buf(b0 + qs_lane_off).v[0];
+            uvec2 qb = ROUVec2Buf(b1 + qs_lane_off).v[0];
+            uvec4 h0, h1;
+            if (gl_SubgroupSize >= 16u) {
+                if (sub16 == 0u) { h0 = ROUVec4Buf(b0).v[0]; h1 = ROUVec4Buf(b1).v[0]; }
+                uint leader = gl_SubgroupInvocationID & ~15u;
+                h0 = uvec4(subgroupShuffle(h0.x, leader), subgroupShuffle(h0.y, leader), subgroupShuffle(h0.z, leader), subgroupShuffle(h0.w, leader));
+                h1 = uvec4(subgroupShuffle(h1.x, leader), subgroupShuffle(h1.y, leader), subgroupShuffle(h1.z, leader), subgroupShuffle(h1.w, leader));
+            } else {
+                h0 = ROUVec4Buf(b0).v[0]; h1 = ROUVec4Buf(b1).v[0];
+            }
+            {
+                vec2 dm = unpackHalf2x16(h0.x);
+                uint ls_lo, lm_lo, ls_hi, lm_hi;
+                moe_q4k_scale_min(h0.y, h0.z, h0.w, j_lo, ls_lo, lm_lo);
+                moe_q4k_scale_min(h0.y, h0.z, h0.w, j_hi, ls_hi, lm_hi);
+                float sq_lo = dot(xl0, moe_u32_to_u8_vec4(qa.x & 0x0F0F0F0Fu)) + dot(xl1, moe_u32_to_u8_vec4(qa.y & 0x0F0F0F0Fu));
+                float sq_hi = dot(xh0, moe_u32_to_u8_vec4((qa.x >> 4u) & 0x0F0F0F0Fu)) + dot(xh1, moe_u32_to_u8_vec4((qa.y >> 4u) & 0x0F0F0F0Fu));
+                acc0 += fma(dm.x * float(ls_lo), sq_lo, -dm.y * float(lm_lo) * sx_lo)
+                      + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
+            }
+            {
+                vec2 dm = unpackHalf2x16(h1.x);
+                uint ls_lo, lm_lo, ls_hi, lm_hi;
+                moe_q4k_scale_min(h1.y, h1.z, h1.w, j_lo, ls_lo, lm_lo);
+                moe_q4k_scale_min(h1.y, h1.z, h1.w, j_hi, ls_hi, lm_hi);
+                float sq_lo = dot(xl0, moe_u32_to_u8_vec4(qb.x & 0x0F0F0F0Fu)) + dot(xl1, moe_u32_to_u8_vec4(qb.y & 0x0F0F0F0Fu));
+                float sq_hi = dot(xh0, moe_u32_to_u8_vec4((qb.x >> 4u) & 0x0F0F0F0Fu)) + dot(xh1, moe_u32_to_u8_vec4((qb.y >> 4u) & 0x0F0F0F0Fu));
+                acc1 += fma(dm.x * float(ls_lo), sq_lo, -dm.y * float(lm_lo) * sx_lo)
+                      + fma(dm.x * float(ls_hi), sq_hi, -dm.y * float(lm_hi) * sx_hi);
+            }
+#else
+            uint64_t b0 = w0_base + uint64_t(k_blk) * 210ul;
+            uint64_t b1 = w1_base + uint64_t(k_blk) * 210ul;
+            uint ql0a = ROU32A2(b0 + ql_lane_off).v[0], ql1a = ROU32A2(b0 + ql_lane_off + 4ul).v[0];
+            uint qh0a = ROU32A2(b0 + qh_lane_off).v[0], qh1a = ROU32A2(b0 + qh_lane_off + 4ul).v[0];
+            uint ql0b = ROU32A2(b1 + ql_lane_off).v[0], ql1b = ROU32A2(b1 + ql_lane_off + 4ul).v[0];
+            uint qh0b = ROU32A2(b1 + qh_lane_off).v[0], qh1b = ROU32A2(b1 + qh_lane_off + 4ul).v[0];
+            float d0, d1;
+            if (gl_SubgroupSize >= 16u) {
+                if (sub16 == 0u) { d0 = load_f16(b0 + 208ul); d1 = load_f16(b1 + 208ul); }
+                uint leader = gl_SubgroupInvocationID & ~15u;
+                d0 = subgroupShuffle(d0, leader);
+                d1 = subgroupShuffle(d1, leader);
+            } else {
+                d0 = load_f16(b0 + 208ul); d1 = load_f16(b1 + 208ul);
+            }
+            {
+                float sc_lo = d0 * float(load_i8(b0 + sc_lo_off));
+                float sc_hi = d0 * float(load_i8(b0 + sc_hi_off));
+                float sq_lo = dot(xl0, moe_u32_to_u8_vec4((ql0a & 0x0F0F0F0Fu) | (((qh0a >> hsh_lo) & 0x03030303u) << 4u)))
+                            + dot(xl1, moe_u32_to_u8_vec4((ql1a & 0x0F0F0F0Fu) | (((qh1a >> hsh_lo) & 0x03030303u) << 4u)));
+                float sq_hi = dot(xh0, moe_u32_to_u8_vec4(((ql0a >> 4u) & 0x0F0F0F0Fu) | (((qh0a >> hsh_hi) & 0x03030303u) << 4u)))
+                            + dot(xh1, moe_u32_to_u8_vec4(((ql1a >> 4u) & 0x0F0F0F0Fu) | (((qh1a >> hsh_hi) & 0x03030303u) << 4u)));
+                acc0 += fma(sc_lo, fma(-32.0, sx_lo, sq_lo), sc_hi * fma(-32.0, sx_hi, sq_hi));
+            }
+            {
+                float sc_lo = d1 * float(load_i8(b1 + sc_lo_off));
+                float sc_hi = d1 * float(load_i8(b1 + sc_hi_off));
+                float sq_lo = dot(xl0, moe_u32_to_u8_vec4((ql0b & 0x0F0F0F0Fu) | (((qh0b >> hsh_lo) & 0x03030303u) << 4u)))
+                            + dot(xl1, moe_u32_to_u8_vec4((ql1b & 0x0F0F0F0Fu) | (((qh1b >> hsh_lo) & 0x03030303u) << 4u)));
+                float sq_hi = dot(xh0, moe_u32_to_u8_vec4(((ql0b >> 4u) & 0x0F0F0F0Fu) | (((qh0b >> hsh_hi) & 0x03030303u) << 4u)))
+                            + dot(xh1, moe_u32_to_u8_vec4(((ql1b >> 4u) & 0x0F0F0F0Fu) | (((qh1b >> hsh_hi) & 0x03030303u) << 4u)));
+                acc1 += fma(sc_lo, fma(-32.0, sx_lo, sq_lo), sc_hi * fma(-32.0, sx_hi, sq_hi));
+            }
+#endif
+        }
+        tot0 = fma(wk, acc0, tot0);
+        tot1 = fma(wk, acc1, tot1);
+    }
+
+    if (gl_SubgroupSize == 64u) {
+        float s0 = subgroupAdd(tot0);
+        float s1 = subgroupAdd(tot1);
+        if (lane == 0u) {
+            Vec2Buf(out_base + uint64_t(row0) * 4ul).v[0] = vec2(s0, s1);
+        }
+    } else {
+        uint sg_per_half = 64u / gl_SubgroupSize;
+        uint sg_in_half = lane / gl_SubgroupSize;
+        float s0 = subgroupAdd(tot0), s1 = subgroupAdd(tot1);
+        if (subgroupElect()) {
+            uint base = (half_id * sg_per_half + sg_in_half) * 2u;
+            red_d[base + 0u] = s0; red_d[base + 1u] = s1;
+        }
+        barrier();
+        if (lane < 2u) {
+            float t = 0.0;
+            uint hbase = half_id * sg_per_half * 2u + lane;
+            for (uint i = 0u; i < sg_per_half; i++) t += red_d[hbase + i * 2u];
+            F32Buf(out_base + uint64_t(row0 + lane) * 4ul).v[0] = t;
+        }
+    }
+#else
+    uint col_local = tid >> 5u;
+    uint sub = tid & 31u;
+    uint col = gl_WorkGroupID.x * 4u + col_local;
+    uint64_t row_off = uint64_t(col) * uint64_t(rb_down);
+    uint part = sub & 3u;
+    uint blk_off = (sub >> 2u) * 32u;
+
+    float tot = 0.0;
+    for (uint k_idx = 0u; k_idx < k_used; k_idx++) {
+        uint eid = ROU32Buf(ids_base + uint64_t(k_idx) * 4ul).v[0];
+        float wk = ROF32Buf(w_base + uint64_t(k_idx) * 4ul).v[0];
+        uint64_t w_row = ROU64Buf(pc.ptr[0] + uint64_t(eid) * 8ul).v[0] + row_off;
+        uint64_t x_base = act_base + uint64_t(k_idx * n_ff_exp) * 4ul;
+        float acc = 0.0;
+        for (uint k0 = 0u; k0 < n_ff_exp; k0 += 256u) {
+            uint kb = k0 + blk_off;
+            float wv[8];
+            moe_decode8_fmt(w_row, kb, part, wv);
+            ROVec4Buf xr = ROVec4Buf(x_base + uint64_t(kb + 8u * part) * 4ul);
+            acc += dot(xr.v[0], vec4(wv[0], wv[1], wv[2], wv[3]))
+                 + dot(xr.v[1], vec4(wv[4], wv[5], wv[6], wv[7]));
+        }
+        tot = fma(wk, acc, tot);
+    }
+    red_d[tid] = tot;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (sub < s) red_d[tid] += red_d[tid + s];
+        barrier();
+    }
+    if (sub == 0u) {
+        F32Buf(out_base + uint64_t(col) * 4ul).v[0] = red_d[tid];
+    }
+#endif
 }
 #endif
 
