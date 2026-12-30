@@ -191,6 +191,15 @@ pub fn FabricPeer.rpc_simple(p: FabricPeer, op: u32, aux: u32) needs { GpuSys } 
     check_ok(rh, rb, p.addr.clone())?
 }
 
+pub fn FabricPeer.wake_send(p: FabricPeer) needs { GpuSys } fails { GpuError } {
+    send_frame(p.fd, FabricHdr { op: OP_WAKE, n_rows: 0, n_tokens: 0, pos0: 0, payload_len: 0, aux: 0 }, [])?
+}
+
+pub fn FabricPeer.wake_recv(p: FabricPeer) needs { GpuSys } fails { GpuError } {
+    let (rh, rb) = recv_frame(p.fd)?
+    check_ok(rh, rb, p.addr.clone())?
+}
+
 /// Runs the persistent worker server loop for a sharded Graph (`[layer_start, layer_end)`).
 /// Accepts coordinator connections sequentially, handles graceful disconnects, and keeps
 /// pipelines + KV cache ready across reconnects.

@@ -5,7 +5,9 @@ namespace bcpp
 pub struct OpsPipes {
     priv embed: Pipe
     priv em_q4_0: Pipe
+    priv em_q3_k: Pipe
     priv em_q4_k: Pipe
+    priv em_q5_k: Pipe
     priv em_q8_0: Pipe
     priv em_f16: Pipe
     priv em_bf16: Pipe
@@ -26,7 +28,9 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
     OpsPipes {
         embed: g.pipeline("embed_q6_K", c)?,
         em_q4_0: g.pipeline("embed_q4_0", c)?,
+        em_q3_k: g.pipeline("embed_q3_K", c)?,
         em_q4_k: g.pipeline("embed_q4_K", c)?,
+        em_q5_k: g.pipeline("embed_q5_K", c)?,
         em_q8_0: g.pipeline("embed_q8_0", c)?,
         em_f16: g.pipeline("embed_f16", c)?,
         em_bf16: g.pipeline("embed_bf16", c)?,
@@ -66,7 +70,9 @@ pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At,
     let pipe = match t.ggml_type {
         14 => p.embed
         2 => p.em_q4_0
+        11 => p.em_q3_k
         12 => p.em_q4_k
+        13 => p.em_q5_k
         8 => p.em_q8_0
         1 => p.em_f16
         30 => p.em_bf16

@@ -8,12 +8,14 @@ pub struct MoePipes {
     priv router: Pipe
     priv topk_softmax: Pipe
     priv gu_q4_k: Pipe
+    priv gu_q5_k: Pipe
     priv gu_q6_k: Pipe
     priv gu_q3_k: Pipe
     priv gu_q2_k: Pipe
     priv gu_iq4_xs: Pipe
     priv gu_f16: Pipe
     priv dr_q6_k: Pipe
+    priv dr_q5_k: Pipe
     priv dr_q4_k: Pipe
     priv dr_q3_k: Pipe
     priv dr_q2_k: Pipe
@@ -31,12 +33,14 @@ pub fn MoePipes.open(g: Gpu, s: Shape) -> MoePipes needs { GpuSys } fails { GpuE
         router: g.pipeline("moe_router_f32", c)?,
         topk_softmax: g.pipeline("moe_topk_softmax", c)?,
         gu_q4_k: g.pipeline("moe_gate_up_swiglu_q4_K", c)?,
+        gu_q5_k: g.pipeline("moe_gate_up_swiglu_q5_K", c)?,
         gu_q6_k: g.pipeline("moe_gate_up_swiglu_q6_K", c)?,
         gu_q3_k: g.pipeline("moe_gate_up_swiglu_q3_K", c)?,
         gu_q2_k: g.pipeline("moe_gate_up_swiglu_q2_K", c)?,
         gu_iq4_xs: g.pipeline("moe_gate_up_swiglu_iq4_xs", c)?,
         gu_f16: g.pipeline("moe_gate_up_swiglu_f16", c)?,
         dr_q6_k: g.pipeline("moe_down_reduce_q6_K", c)?,
+        dr_q5_k: g.pipeline("moe_down_reduce_q5_K", c)?,
         dr_q4_k: g.pipeline("moe_down_reduce_q4_K", c)?,
         dr_q3_k: g.pipeline("moe_down_reduce_q3_K", c)?,
         dr_q2_k: g.pipeline("moe_down_reduce_q2_K", c)?,
@@ -70,6 +74,7 @@ pub fn MoePipes.enc_topk_softmax(p: MoePipes, e: Enc, router_out: Buf, ids_out: 
 pub fn MoePipes.enc_gate_up_swiglu(p: MoePipes, e: Enc, ggml_type: u32, gate_bdas: At, up_bdas: At, xn: Buf, ids: Buf, act: Buf, n_embd: u32, n_ff_exp: u32, k_used: u32, n_rows: u32, rb_gate: u32, rb_up: u32) needs { GpuSys } fails { GpuError } {
     let pipe = match ggml_type {
         12 => p.gu_q4_k
+        13 => p.gu_q5_k
         14 => p.gu_q6_k
         11 => p.gu_q3_k
         10 => p.gu_q2_k
@@ -93,6 +98,7 @@ pub fn MoePipes.enc_gate_up_swiglu(p: MoePipes, e: Enc, ggml_type: u32, gate_bda
 pub fn MoePipes.enc_down_reduce(p: MoePipes, e: Enc, ggml_type: u32, down_bdas: At, act: Buf, ids: Buf, weights: Buf, out_o: Buf, n_ff_exp: u32, n_embd: u32, k_used: u32, n_rows: u32, rb_down: u32) needs { GpuSys } fails { GpuError } {
     let pipe = match ggml_type {
         14 => p.dr_q6_k
+        13 => p.dr_q5_k
         12 => p.dr_q4_k
         11 => p.dr_q3_k
         10 => p.dr_q2_k
@@ -297,8 +303,8 @@ pub fn ExpertCache.open_ex(g: Gpu, path: str, layers: [Layer], cache_mb: u32, ra
         let gt = ly.ffn_gate_exps.ggml_type
         let ut = ly.ffn_up_exps.ggml_type
         let dt = ly.ffn_down_exps.ggml_type
-        let gt_ok = gt == 1 || gt == 10 || gt == 11 || gt == 12 || gt == 14 || gt == 23
-        let dt_ok = dt == 1 || dt == 10 || dt == 11 || dt == 12 || dt == 14 || dt == 23
+        let gt_ok = gt == 1 || gt == 10 || gt == 11 || gt == 12 || gt == 13 || gt == 14 || gt == 23
+        let dt_ok = dt == 1 || dt == 10 || dt == 11 || dt == 12 || dt == 13 || dt == 14 || dt == 23
         if !gt_ok || !dt_ok || gt != ut ||
             ly.ffn_gate_exps.n_in % 256 != 0 || ly.ffn_gate_exps.n_out % 4 != 0 ||
             ly.ffn_down_exps.n_in % 256 != 0 || ly.ffn_down_exps.n_out % 4 != 0 {

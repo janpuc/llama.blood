@@ -17,7 +17,9 @@ compile_one() {
 
 # Ops kernels (15)
 compile_one embed_q4_0     ops.comp -DOP_EMBED_Q4_0
+compile_one embed_q3_K     ops.comp -DOP_EMBED_Q3_K
 compile_one embed_q4_K     ops.comp -DOP_EMBED_Q4_K
+compile_one embed_q5_K     ops.comp -DOP_EMBED_Q5_K
 compile_one embed_q6_K     ops.comp -DOP_EMBED_Q6_K
 compile_one embed_q8_0     ops.comp -DOP_EMBED_Q8_0
 compile_one embed_f16      ops.comp -DOP_EMBED_F16
@@ -39,6 +41,7 @@ for spec in \
     "q4_0   FMT_Q4_0   512" \
     "q4_1   FMT_Q4_1   512" \
     "q4_K   FMT_Q4_K   256" \
+    "q5_K   FMT_Q5_K   256" \
     "q6_K   FMT_Q6_K   256" \
     "q8_0   FMT_Q8_0   256" \
     "f16    FMT_F16    256" \
@@ -82,6 +85,7 @@ compile_one moe_scatter_add_rows moe.comp -DOP_MOE_SCATTER_ADD_ROWS
 compile_one moe_zero             moe.comp -DOP_MOE_ZERO
 for spec in \
     "q4_K   FMT_Q4_K" \
+    "q5_K   FMT_Q5_K" \
     "q6_K   FMT_Q6_K" \
     "q3_K   FMT_Q3_K" \
     "q2_K   FMT_Q2_K" \

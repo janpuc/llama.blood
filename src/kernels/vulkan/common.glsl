@@ -129,6 +129,35 @@ void decode8_q4_K(uint64_t row, uint k, uint part, out float w[8]) {
     w[7] = float((c1 >> 24u) & 255u) * d - m;
 }
 
+void decode8_q5_K(uint64_t row, uint k, uint part, out float w[8]) {
+    uint64_t b = row + uint64_t(k / 256u) * 176ul;
+    uint64_t sc = b + 4ul;
+    uint j = (k % 256u) / 32u;
+    uint shift = 4u * (j & 1u);
+    uint ls = j < 4u ? (load_u8(sc + uint64_t(j)) & 63u)
+                     : ((load_u8(sc + uint64_t(j + 4u)) & 15u) | ((load_u8(sc + uint64_t(j - 4u)) >> 6u) << 4u));
+    uint lm = j < 4u ? (load_u8(sc + uint64_t(j + 4u)) & 63u)
+                     : ((load_u8(sc + uint64_t(j + 4u)) >> 4u) | ((load_u8(sc + uint64_t(j)) >> 6u) << 4u));
+    float d = load_f16(b) * float(ls);
+    float m = load_f16(b + 2ul) * float(lm);
+    uint64_t q = b + 48ul + uint64_t(32u * (j >> 1u) + 8u * part);
+    uint64_t qh = b + 16ul + uint64_t(8u * part);
+    uint c0 = (load_u32_unaligned(q) >> shift) & 0x0F0F0F0Fu;
+    uint c1 = (load_u32_unaligned(q + 4ul) >> shift) & 0x0F0F0F0Fu;
+    uint h0 = (load_u32_unaligned(qh) >> j) & 0x01010101u;
+    uint h1 = (load_u32_unaligned(qh + 4ul) >> j) & 0x01010101u;
+    c0 |= (h0 << 4u);
+    c1 |= (h1 << 4u);
+    w[0] = float(c0 & 255u) * d - m;
+    w[1] = float((c0 >> 8u) & 255u) * d - m;
+    w[2] = float((c0 >> 16u) & 255u) * d - m;
+    w[3] = float((c0 >> 24u) & 255u) * d - m;
+    w[4] = float(c1 & 255u) * d - m;
+    w[5] = float((c1 >> 8u) & 255u) * d - m;
+    w[6] = float((c1 >> 16u) & 255u) * d - m;
+    w[7] = float((c1 >> 24u) & 255u) * d - m;
+}
+
 void decode8_q6_K(uint64_t row, uint k, uint part, out float w[8]) {
     uint64_t b = row + uint64_t(k / 256u) * 210ul;
     uint h = (k % 256u) / 128u;

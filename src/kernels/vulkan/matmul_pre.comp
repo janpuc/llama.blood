@@ -27,6 +27,8 @@ void decode8_fmt(uint64_t row, uint k, uint part, out float w[8]) {
     decode8_q4_1(row, k, part, w);
 #elif defined(FMT_Q4_K)
     decode8_q4_K(row, k, part, w);
+#elif defined(FMT_Q5_K)
+    decode8_q5_K(row, k, part, w);
 #elif defined(FMT_Q6_K)
     decode8_q6_K(row, k, part, w);
 #elif defined(FMT_Q8_0)

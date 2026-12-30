@@ -1030,13 +1030,6 @@ int32_t bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
         }
     }
 
-    size_t align = (size_t)getpagesize();
-    size_t map_len = ((size_t)st.st_size + align - 1) & ~(align - 1);
-    void *m = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
-    int map_errno = errno;
-    close(fd);
-    if (m == MAP_FAILED) return bc_fail(strerror(map_errno));
-
     size_t buf_len = (size_t)((total_bytes + 63ull) & ~63ull);
     bc_buf *b = NULL;
     if (bc_alloc_buf(d, buf_len,
@@ -1047,7 +1040,7 @@ int32_t bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &b) != 0) {
-            munmap(m, map_len);
+            close(fd);
             return -1;
         }
     }
@@ -1055,16 +1048,33 @@ int32_t bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
 
     int32_t rc = 0;
     if (b->mapped) {
-        for (size_t i = 0; i < src_n; i++) {
-            if (lens[i] > 0) memcpy(b->mapped + dst_offs[i], (const uint8_t *)m + src_offs[i], (size_t)lens[i]);
+        for (size_t i = 0; i < src_n && rc == 0; i++) {
+            uint64_t done = 0;
+            while (done < lens[i]) {
+                ssize_t r = pread(fd, b->mapped + dst_offs[i] + done, (size_t)(lens[i] - done),
+                                  (off_t)(src_offs[i] + done));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    rc = bc_fail(strerror(errno));
+                    break;
+                }
+                if (r == 0) {
+                    rc = bc_fail("unexpected EOF reading shard slices");
+                    break;
+                }
+                done += (uint64_t)r;
+            }
+            if (lens[i] > 0) {
+                (void)posix_fadvise(fd, (off_t)src_offs[i], (off_t)lens[i], POSIX_FADV_DONTNEED);
+            }
         }
     } else {
-        const size_t chunk_cap = 16u * 1024u * 1024u;
+        const size_t chunk_cap = 32u * 1024u * 1024u;
         bc_buf *stg = NULL;
         if (bc_alloc_buf(d, chunk_cap,
                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                          0, 0, &stg) != 0) {
-            munmap(m, map_len);
+            close(fd);
             bc_release(bc_handle(b));
             return -1;
         }
@@ -1073,7 +1083,23 @@ int32_t bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
             while (done < lens[i]) {
                 size_t n = (size_t)(lens[i] - done);
                 if (n > chunk_cap) n = chunk_cap;
-                memcpy(stg->mapped, (const uint8_t *)m + src_offs[i] + done, n);
+                size_t got = 0;
+                while (got < n) {
+                    ssize_t r = pread(fd, stg->mapped + got, n - got,
+                                      (off_t)(src_offs[i] + done + got));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        rc = bc_fail(strerror(errno));
+                        break;
+                    }
+                    if (r == 0) {
+                        rc = bc_fail("unexpected EOF reading shard slices");
+                        break;
+                    }
+                    got += (size_t)r;
+                }
+                if (rc != 0) break;
+                (void)posix_fadvise(fd, (off_t)(src_offs[i] + done), (off_t)n, POSIX_FADV_DONTNEED);
                 VkCommandBuffer cmd = VK_NULL_HANDLE;
                 rc = bc_alloc_oneshot_cmd(d, &cmd);
                 if (rc != 0) break;
@@ -1091,7 +1117,8 @@ int32_t bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
         }
         bc_release(bc_handle(stg));
     }
-    munmap(m, map_len);
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
     if (rc != 0) {
         bc_release(bc_handle(b));
         return -1;

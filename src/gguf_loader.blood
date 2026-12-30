@@ -67,7 +67,7 @@ priv fn type_name(t: u32) -> str {
 }
 
 /// Types with matrix product kernels.
-priv fn weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || t == 10 || t == 11 || t == 12 || t == 14 || t == 23 || t == 30 }
+priv fn weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 23 || t == 30 }
 
 /// Norms and `rope_freqs` are read as plain floats.
 priv fn vector_type_ok(t: u32) -> bool { t == 0 }
@@ -258,7 +258,7 @@ pub fn parse_meta_shard(head: [u8], file_len: u64, layer_start: u32, layer_end: 
         let te = need_tensor(index, refs, "token_embd.weight")?
         // Q4_1 has a matrix product kernel but no embed kernel.
         if !weight_type_ok(te.ggml_type) || te.ggml_type == 3 {
-            fail GpuError { message: "token_embd.weight has type ${te.ggml_type} (${type_name(te.ggml_type)}), want F16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q6_K, IQ4_XS, or BF16" }
+            fail GpuError { message: "token_embd.weight has type ${te.ggml_type} (${type_name(te.ggml_type)}), want F16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, or BF16" }
         }
         if te.n_in != n_embd || te.n_out == 0 {
             fail GpuError { message: "unexpected shape [${te.n_in}, ${te.n_out}] for token_embd.weight, want [$n_embd, >0]" }

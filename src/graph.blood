@@ -397,8 +397,8 @@ pub fn Graph.sleep(mut gr: Graph) needs { GpuSys } {
     }
 }
 
-/// Re-maps model weights and re-allocates KV and scratch buffers after idle sleep.
-pub fn Graph.wake(mut gr: Graph) needs { GpuSys } fails { GpuError } {
+/// Re-maps local model weights and re-allocates KV and scratch buffers after idle sleep.
+priv fn Graph.wake_local(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     if !gr.sleeping { return }
     let c = gr.config
     let l = gr.layers.len()
@@ -472,9 +472,32 @@ pub fn Graph.wake(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     }
     gr.prefix_len = 0
     gr.sleeping = false
+}
+
+/// Wakes local stage and all pipeline peers in parallel so every NVMe drive loads concurrently.
+pub fn Graph.wake(mut gr: Graph) needs { GpuSys } fails { GpuError } {
+    if !gr.sleeping { return }
+    let sent: u64 = 0
     for p in gr.peers {
-        p.rpc_simple(OP_WAKE, 0u32)?
+        p.wake_send()?
+        sent += 1
     }
+    let local_err: Option<GpuError> = .None
+    try {
+        gr.wake_local()?
+    } catch {
+        err => { local_err = .Some(err) }
+    }
+    let peer_err: Option<GpuError> = .None
+    for i in 0u64..sent {
+        try {
+            gr.peers[i].wake_recv()?
+        } catch {
+            err => { if peer_err is .None { peer_err = .Some(err) } }
+        }
+    }
+    if local_err is .Some(err) { fail err }
+    if peer_err is .Some(err) { fail err }
 }
 
 /// Writes `vals` as u32 words at the start of `b`, through the reused host buffer.

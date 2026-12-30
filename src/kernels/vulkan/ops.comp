@@ -5,8 +5,9 @@
 // Small kernels: embed_*, rms_norm, add_rms_norm, rope_q[_split], kv_store[_split], swiglu, add, argmax.
 // Compiled once per OP_* define via tools/build_vulkan.sh.
 
-#if defined(OP_EMBED_Q4_0) || defined(OP_EMBED_Q4_K) || defined(OP_EMBED_Q6_K) || \
-    defined(OP_EMBED_Q8_0) || defined(OP_EMBED_F16)  || defined(OP_EMBED_BF16)
+#if defined(OP_EMBED_Q4_0) || defined(OP_EMBED_Q3_K) || defined(OP_EMBED_Q4_K) || \
+    defined(OP_EMBED_Q5_K) || defined(OP_EMBED_Q6_K) || defined(OP_EMBED_Q8_0) || \
+    defined(OP_EMBED_F16)  || defined(OP_EMBED_BF16)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
@@ -42,6 +43,27 @@ void main() {
 #elif defined(OP_EMBED_Q8_0)
     uint64_t b = r + uint64_t(j / 32u) * 34ul;
     val = load_f16(b) * float(load_i8(b + 2ul + uint64_t(j % 32u)));
+#elif defined(OP_EMBED_Q3_K)
+    uint64_t b = r + uint64_t(j / 256u) * 110ul;
+    uint k0 = j % 256u;
+    uint is = k0 >> 4u;
+    uint s0 = load_u32_unaligned(b + 96ul);
+    uint s1 = load_u32_unaligned(b + 100ul);
+    uint s2 = load_u32_unaligned(b + 104ul);
+    uint word = 0u;
+    if (is < 4u)       word = (s0 & 0x0F0F0F0Fu) | ((s2 & 0x03030303u) << 4u);
+    else if (is < 8u)  word = (s1 & 0x0F0F0F0Fu) | (((s2 >> 2u) & 0x03030303u) << 4u);
+    else if (is < 12u) word = ((s0 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 4u) & 0x03030303u) << 4u);
+    else               word = ((s1 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 6u) & 0x03030303u) << 4u);
+    int sc = int((word >> (8u * (is & 3u))) & 0xFFu) - 32;
+    float dl = load_f16(b + 108ul) * float(sc);
+    uint h = k0 >> 7u;
+    uint rem = k0 & 127u;
+    uint q = rem >> 5u;
+    uint idx = rem & 31u;
+    int lo = int((load_u8(b + 32ul + uint64_t(32u * h + idx)) >> (2u * q)) & 3u);
+    int hi = (((load_u8(b + uint64_t(idx)) >> (4u * h + q)) & 1u) != 0u) ? 0 : 4;
+    val = dl * float(lo - hi);
 #elif defined(OP_EMBED_Q4_K)
     uint64_t b = r + uint64_t(j / 256u) * 144ul;
     uint64_t sc = b + 4ul;
@@ -53,6 +75,19 @@ void main() {
                      : ((load_u8(sc + uint64_t(s + 4u)) >> 4u) | ((load_u8(sc + uint64_t(s)) >> 6u) << 4u));
     uint q = (load_u8(b + 16ul + uint64_t(32u * (s >> 1u) + (k % 32u))) >> (4u * (s & 1u))) & 15u;
     val = load_f16(b) * float(ls) * float(q) - load_f16(b + 2ul) * float(lm);
+#elif defined(OP_EMBED_Q5_K)
+    uint64_t b = r + uint64_t(j / 256u) * 176ul;
+    uint64_t sc = b + 4ul;
+    uint k = j % 256u;
+    uint s = k / 32u;
+    uint idx = k % 32u;
+    uint ls = s < 4u ? (load_u8(sc + uint64_t(s)) & 63u)
+                     : ((load_u8(sc + uint64_t(s + 4u)) & 15u) | ((load_u8(sc + uint64_t(s - 4u)) >> 6u) << 4u));
+    uint lm = s < 4u ? (load_u8(sc + uint64_t(s + 4u)) & 63u)
+                     : ((load_u8(sc + uint64_t(s + 4u)) >> 4u) | ((load_u8(sc + uint64_t(s)) >> 6u) << 4u));
+    uint q = (load_u8(b + 48ul + uint64_t(32u * (s >> 1u) + idx)) >> (4u * (s & 1u))) & 15u;
+    uint hi = ((load_u8(b + 16ul + uint64_t(idx)) >> s) & 1u) << 4u;
+    val = load_f16(b) * float(ls) * float(q | hi) - load_f16(b + 2ul) * float(lm);
 #elif defined(OP_EMBED_F16)
     val = load_f16(r + uint64_t(j) * 2ul);
 #elif defined(OP_EMBED_BF16)

@@ -877,11 +877,12 @@ def _make_quant_weight(r, t, n_in, n_out):
 
 
 def test_extra_quants():
-    """Verify Q2_K (10), Q3_K (11), and IQ4_XS (23) decode and prefill Vulkan kernels
+    """Verify Q2_K (10), Q3_K (11), Q5_K (13), and IQ4_XS (23) decode and prefill Vulkan kernels
     against gguf.quants.dequantize FP64 reference."""
     extra_types = {
         10: ("Q2_K", 84, 256),
         11: ("Q3_K", 110, 256),
+        13: ("Q5_K", 176, 256),
         23: ("IQ4_XS", 136, 256),
     }
     offset = 64
@@ -970,7 +971,7 @@ def _write_quant_qwen3moe_gguf(path):
         q = _make_quant_weight(r, int(qtype), n_in, n_exp * n_out).reshape(n_exp, n_out, -1)
         w.add_tensor(name, q, raw_dtype=qtype)
 
-    w.add_tensor("token_embd.weight", f16((n_vocab, n_embd), 0.15))
+    w.add_tensor("token_embd.weight", _make_quant_weight(r, int(GGMLQuantizationType.Q3_K), n_embd, n_vocab), raw_dtype=GGMLQuantizationType.Q3_K)
     w.add_tensor("output_norm.weight", f32_ones(n_embd))
     w.add_tensor("output.weight", f16((n_vocab, n_embd), 0.25))
     for l in range(n_layers):
@@ -980,12 +981,19 @@ def _write_quant_qwen3moe_gguf(path):
         w.add_tensor(p + "attn_k_norm.weight", f32_ones(head_dim))
         w.add_tensor(p + "attn_q.weight", f16((q_dim, n_embd)))
         w.add_tensor(p + "attn_k.weight", f16((kv_dim, n_embd)))
-        w.add_tensor(p + "attn_v.weight", f16((kv_dim, n_embd)))
+        if l == 0:
+            w.add_tensor(p + "attn_v.weight", _make_quant_weight(r, int(GGMLQuantizationType.Q5_K), n_embd, kv_dim), raw_dtype=GGMLQuantizationType.Q5_K)
+        else:
+            w.add_tensor(p + "attn_v.weight", f16((kv_dim, n_embd)))
         w.add_tensor(p + "attn_output.weight", f16((n_embd, q_dim)))
         w.add_tensor(p + "ffn_norm.weight", f32_ones(n_embd))
         w.add_tensor(p + "ffn_gate_inp.weight", f32((n_experts, n_embd), 0.3))
-        # Mix Q4_K+Q6_K (layers 0-3, exact Qwen3-30B-A3B Q4_K_M hot path) and Q3_K+IQ4_XS (layers 4-5)
-        if l < 4:
+        # Mix Q4_K+Q5_K (layer 0), Q4_K+Q6_K (layers 1-3), and Q3_K+IQ4_XS (layers 4-5)
+        if l == 0:
+            q_tensor(p + "ffn_gate_exps.weight", (n_experts, n_ff_exp, n_embd), GGMLQuantizationType.Q4_K)
+            q_tensor(p + "ffn_up_exps.weight", (n_experts, n_ff_exp, n_embd), GGMLQuantizationType.Q4_K)
+            q_tensor(p + "ffn_down_exps.weight", (n_experts, n_embd, n_ff_exp), GGMLQuantizationType.Q5_K)
+        elif l < 4:
             q_tensor(p + "ffn_gate_exps.weight", (n_experts, n_ff_exp, n_embd), GGMLQuantizationType.Q4_K)
             q_tensor(p + "ffn_up_exps.weight", (n_experts, n_ff_exp, n_embd), GGMLQuantizationType.Q4_K)
             q_tensor(p + "ffn_down_exps.weight", (n_experts, n_embd, n_ff_exp), GGMLQuantizationType.Q6_K)
@@ -1057,13 +1065,15 @@ def test_v04_moe_resident_spec_shard_e2e():
             procs.append(subprocess.Popen(
                 [srv_bin, sh2, "--worker", "--layer-start", "4", "--layer-end", "6",
                  "--port", str(p_w2), "--health-port", str(h_w2), "--ctx", "256", "--tail", "64",
-                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "3", "--expert-ram-mb", "64"],
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "3", "--expert-ram-mb", "64",
+                 "--start-sleeping"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ))
             procs.append(subprocess.Popen(
                 [srv_bin, sh1, "--worker", "--layer-start", "2", "--layer-end", "4",
                  "--port", str(p_w1), "--health-port", str(h_w1), "--ctx", "256", "--tail", "64",
-                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "3", "--expert-ram-mb", "64"],
+                 "--agents", "1", "--kv-q8", "--expert-cache-mb", "3", "--expert-ram-mb", "64",
+                 "--start-sleeping"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ))
             _wait_health(h_w1, procs[1])
@@ -1073,10 +1083,13 @@ def test_v04_moe_resident_spec_shard_e2e():
                  "--peers", f"127.0.0.1:{p_w1},127.0.0.1:{p_w2}",
                  "--port", str(p_coord), "--ctx", "256", "--tail", "64",
                  "--agents", "1", "--kv-q8", "--expert-cache-mb", "3", "--expert-ram-mb", "64",
+                 "--start-sleeping",
                  "--spec-pld", "--spec-pld-k", "4", "--spec-self-k", "3", "--spec-self-top", "2"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ))
             _wait_health(p_coord, procs[2])
+            props0 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p_coord}/props", timeout=10).read())
+            assert props0.get("is_sleeping") is True, f"expected --start-sleeping true: {props0}"
 
             got_short = _chat(p_coord, msg_short, max_tokens=10, temperature=0.0)
             got_long = _chat(p_coord, msg_long, max_tokens=10, temperature=0.0)
@@ -1085,7 +1098,7 @@ def test_v04_moe_resident_spec_shard_e2e():
             assert "llamacpp:speculative_drafted_total" in m_res, f"missing spec metrics:\n{m_res}"
             assert got_short == ref_short, f"v04 short mismatch: got={got_short!r} ref={ref_short!r}"
             assert got_long == ref_long, f"v04 long (microbatch PP) mismatch: got={got_long!r} ref={ref_long!r}"
-            print("  v04_moe_resident_spec  shards=trimmed resident_1cb=1 microbatch_pp=exact pld+s2_moe=exact PASS")
+            print("  v04_moe_resident_spec  shards=trimmed start_sleeping+wake=exact q3k_embed+q5k=exact PASS")
         except Exception:
             for idx, pr in enumerate(procs):
                 pr.terminate()

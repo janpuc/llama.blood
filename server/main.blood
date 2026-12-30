@@ -20,6 +20,7 @@ priv struct Flags {
     kv_dir: str
     kv_gb: u32
     sleep_idle_s: u32
+    start_sleeping: bool
     embedding: bool
     reranking: bool
     pooling: str
@@ -51,7 +52,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
     let f = Flags {
         model: "", host: "127.0.0.1", port: 8080, ctx: 8192, ubatch: 0, tail: 1024, agents: 16,
         alias: "", template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20,
-        sleep_idle_s: 0, embedding: false, reranking: false, pooling: "", metrics: false, kv_q8: false,
+        sleep_idle_s: 0, start_sleeping: false, embedding: false, reranking: false, pooling: "", metrics: false, kv_q8: false,
         worker: false, layer_start: 0, layer_end: 0, health_port: 8081, peers: [],
         expert_cache_mb: 0, expert_ram_mb: 0, draft_model: "", draft_k: 4,
         spec_pld: false, spec_pld_k: 4, spec_self_k: 0, spec_self_top: 2,
@@ -71,6 +72,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--metrics" => { f.metrics = true; continue }
             "--kv-q8" => { f.kv_q8 = true; continue }
             "--worker" => { f.worker = true; continue }
+            "--start-sleeping" => { f.start_sleeping = true; continue }
             "--spec-pld" => { f.spec_pld = true; continue }
             "--cont-batching" => { continue }
             _ => {}
@@ -215,6 +217,10 @@ priv fn serve_worker(f: Flags) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } 
     if !moe_s.is_empty() {
         std.sys.Stdio.eprintln("moe-cache: $moe_s")
     }
+    if f.start_sleeping {
+        gr.sleep_local()
+        std.sys.Stdio.eprintln("llama-blood-worker: started sleeping (0 MiB GTT until wake)")
+    }
     bcpp.run_worker(mut gr, f.host.clone(), f.port.to_u32(), f.health_port.to_u32())?
 }
 
@@ -260,6 +266,14 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     en.spec_pld_k = f.spec_pld_k
     en.spec_self_k = f.spec_self_k
     en.spec_self_top = f.spec_self_top
+    if f.start_sleeping {
+        en.gr.sleep()
+        if std.mem.take(mut en.draft) is .Some(dgr) {
+            dgr.sleep_local()
+            en.draft = .Some(move dgr)
+        }
+        std.sys.Stdio.eprintln("llama-blood-server: ${en.host.model} started sleeping (0 MiB GTT until first request)")
+    }
     let kv_tag = if f.kv_q8 { ", kv=q8" } else { "" }
     let sh_tag = if f.peers.len() > 0 { ", fabric=${f.peers.len() + 1} stages" } else { "" }
     let moe_s = en.gr.moe_cache_summary()
