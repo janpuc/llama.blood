@@ -270,6 +270,10 @@ pub fn ExpertCache.open(g: Gpu, path: str, layers: [Layer], cache_mb: u32, min_s
 }
 
 pub fn ExpertCache.open_ex(g: Gpu, path: str, layers: [Layer], cache_mb: u32, ram_mb: u32, min_slots: u32) -> ExpertCache needs { GpuSys } fails { GpuError } {
+    ExpertCache.open_opts(g, path, layers, cache_mb, ram_mb, min_slots, false)?
+}
+
+pub fn ExpertCache.open_opts(g: Gpu, path: str, layers: [Layer], cache_mb: u32, ram_mb: u32, min_slots: u32, start_sleeping: bool) -> ExpertCache needs { GpuSys } fails { GpuError } {
     let max_gate: u64 = 0
     let max_up: u64 = 0
     let max_down: u64 = 0
@@ -319,6 +323,59 @@ pub fn ExpertCache.open_ex(g: Gpu, path: str, layers: [Layer], cache_mb: u32, ra
         (total_layer_bytes <= kernel_gtt && total_layer_bytes + gtt_headroom <= kernel_gtt)
 
     if can_fuse && total_layer_bytes <= gtt_budget + ram_budget && fits_kernel_gtt {
+        if start_sleeping {
+            let gtt_used: u64 = 0
+            let ram_used: u64 = 0
+            let gtt_l: u32 = 0
+            let ram_l: u32 = 0
+            for ly in layers {
+                let ne = ly.ffn_gate_exps.n_experts.to_u64()
+                let g_tot = ly.ffn_gate_exps.expert_bytes * ne
+                let u_tot = ly.ffn_up_exps.expert_bytes * ne
+                let d_tot = ly.ffn_down_exps.expert_bytes * ne
+                let lt = align256(align256(align256(g_tot) + u_tot) + d_tot)
+                if gtt_used + lt <= gtt_budget {
+                    gtt_used += lt
+                    gtt_l += 1
+                } else {
+                    ram_used += lt
+                    ram_l += 1
+                }
+            }
+            return ExpertCache {
+                resident: true,
+                can_fuse: true,
+                res_gtt_layers: gtt_l,
+                res_ram_layers: ram_l,
+                res_gtt_bytes: gtt_used,
+                res_ram_bytes: ram_used,
+                gate_bdas: Buf.empty(),
+                up_bdas: Buf.empty(),
+                down_bdas: Buf.empty(),
+                n_experts_per_layer: n_exp_per,
+                buf: Buf.empty(),
+                file: MmapFile { raw: 0, len: 0 },
+                n_slots: total_exps.to_u32(),
+                total_exps: total_exps,
+                gate_off: gate_off,
+                up_off: up_off,
+                down_off: down_off,
+                slot_stride: slot_stride,
+                cache_bytes: gtt_used + ram_used,
+                hits: 0,
+                misses: 0,
+                path: path.clone(),
+                layers: layers.to_vec(),
+                cache_mb: cache_mb,
+                ram_mb: ram_mb,
+                res_bufs: [],
+                key_to_slot: Map.new(),
+                slot_key: [],
+                last_used: [],
+                slot_freq: [],
+                tick: 0,
+            }
+        }
         let (res_bufs, gate_bdas, up_bdas, down_bdas, gtt_l, ram_l, gtt_b, ram_b) =
             load_resident_banks(g, path.clone(), layers, gtt_budget)?
         let dummy = g.buffer(16u64)?
@@ -365,15 +422,52 @@ pub fn ExpertCache.open_ex(g: Gpu, path: str, layers: [Layer], cache_mb: u32, ra
     if n_slots_u64 == 0 { n_slots_u64 = 1 }
     let cache_bytes = n_slots_u64 * slot_stride
 
+    let slot_key: Vec<u64> = Vec.filled(n_slots_u64, NO_KEY)
+    let last_used: Vec<u64> = Vec.filled(n_slots_u64, 0u64)
+    let slot_freq: Vec<u32> = Vec.filled(n_slots_u64, 0u32)
+
+    if start_sleeping {
+        return ExpertCache {
+            resident: false,
+            can_fuse: can_fuse,
+            res_gtt_layers: 0,
+            res_ram_layers: 0,
+            res_gtt_bytes: 0,
+            res_ram_bytes: 0,
+            gate_bdas: Buf.empty(),
+            up_bdas: Buf.empty(),
+            down_bdas: Buf.empty(),
+            n_experts_per_layer: n_exp_per,
+            buf: Buf.empty(),
+            file: MmapFile { raw: 0, len: 0 },
+            n_slots: n_slots_u64.to_u32(),
+            total_exps: total_exps,
+            gate_off: gate_off,
+            up_off: up_off,
+            down_off: down_off,
+            slot_stride: slot_stride,
+            cache_bytes: cache_bytes,
+            hits: 0,
+            misses: 0,
+            path: path.clone(),
+            layers: layers.to_vec(),
+            cache_mb: cache_mb,
+            ram_mb: ram_mb,
+            res_bufs: [],
+            key_to_slot: Map.new(),
+            slot_key: move slot_key,
+            last_used: move last_used,
+            slot_freq: move slot_freq,
+            tick: 0,
+        }
+    }
+
     let file = MmapFile.open(path.clone())?
     let buf = g.buffer(cache_bytes)?
     let bda_cap = std.num.max(16u64, n_exp_per.to_u64() * 8u64)
     let d1 = g.buffer(bda_cap)?
     let d2 = g.buffer(bda_cap)?
     let d3 = g.buffer(bda_cap)?
-    let slot_key: Vec<u64> = Vec.filled(n_slots_u64, NO_KEY)
-    let last_used: Vec<u64> = Vec.filled(n_slots_u64, 0u64)
-    let slot_freq: Vec<u32> = Vec.filled(n_slots_u64, 0u32)
 
     if ram_mb > 0 {
         let pf_offs: Vec<u64> = []
@@ -456,7 +550,13 @@ pub fn ExpertCache.wake(mut ec: ExpertCache, g: Gpu) needs { GpuSys } fails { Gp
         ec.buf = g.buffer(16u64)?
         return
     }
+    if ec.file.len == 0 {
+        ec.file = MmapFile.open(ec.path.clone())?
+    }
     ec.buf = g.buffer(ec.cache_bytes)?
+    if ec.can_fuse && ec.buf.bda() == 0 {
+        ec.can_fuse = false
+    }
     let bda_cap = std.num.max(16u64, ec.n_experts_per_layer.to_u64() * 8u64)
     ec.gate_bdas = g.buffer(bda_cap)?
     ec.up_bdas = g.buffer(bda_cap)?

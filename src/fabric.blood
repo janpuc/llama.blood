@@ -204,6 +204,7 @@ pub fn FabricPeer.wake_recv(p: FabricPeer) needs { GpuSys } fails { GpuError } {
 /// Accepts coordinator connections sequentially, handles graceful disconnects, and keeps
 /// pipelines + KV cache ready across reconnects.
 pub fn run_worker(mut gr: Graph, host: str, port: u32, health_port: u32) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    install_stop_signals()
     if health_port > 0 { start_health_listener(health_port)? }
     let lfd = net_listen(host.clone(), port)?
     defer net_close(lfd)
@@ -211,19 +212,29 @@ pub fn run_worker(mut gr: Graph, host: str, port: u32, health_port: u32) needs {
     let tag = if gr.has_head { " (final+lm_head)" } else { " (intermediate)" }
     std.sys.Stdio.eprintln("llama-blood-worker: layers [${gr.layer_start}..${gr.layer_end})/${c.layers}$tag, n_embd=${c.n_embd}, kv_q8=${gr.kv_q8}")
     std.sys.Stdio.eprintln("listening on tcp://$host:$port (health=:$health_port)")
-    while true {
-        let cfd = net_accept(lfd)?
+    while !stop_requested() {
+        let cfd: u64 = 0
+        try {
+            cfd = net_accept(lfd)?
+        } catch {
+            GpuError { message } => {
+                if stop_requested() { break }
+                fail GpuError { message: message }
+            }
+        }
         try {
             serve_worker_conn(mut gr, cfd)?
         } catch {
             GpuError { message } => {
-                if !message.contains("closed connection") {
+                if !stop_requested() && !message.contains("closed connection") {
                     std.sys.Stdio.eprintln("fabric worker session ended: $message")
                 }
             }
         }
         net_close(cfd)
     }
+    gr.sleep_local()
+    std.sys.Stdio.eprintln("llama-blood-worker: shutting down cleanly after signal")
 }
 
 priv fn serve_worker_conn(mut gr: Graph, cfd: u64) needs { GpuSys } fails { GpuError } {

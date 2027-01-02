@@ -23,6 +23,9 @@ pub shareable extern service GpuSys {
     priv fn bc_f32_to_f16(src: [u8], mut dst: [u8]) -> i32 = "bc_f32_to_f16";
     priv fn bc_f16_to_f32(src: [u8], mut dst: [u8]) -> i32 = "bc_f16_to_f32";
     priv fn bc_health_start(port: u32) -> i32 = "bc_health_start";
+    priv fn bc_install_stop_signals() = "bc_install_stop_signals";
+    priv fn bc_stop_requested() -> i32 = "bc_stop_requested";
+    priv fn bc_shard_serve_start(port: u32, dir: [u8]) -> i32 = "bc_shard_serve_start";
     priv fn bc_buffer_new(dev: u64, len: u64, mut out_buf: u64) -> i32 = "bc_buffer_new";
     priv fn bc_buffer_write(buf: u64, off: u64, src: [u8]) -> i32 = "bc_buffer_write";
     priv fn bc_buffer_read(buf: u64, off: u64, mut dst: [u8]) -> i32 = "bc_buffer_read";
@@ -48,6 +51,9 @@ pub struct GpuError { pub message: str }
 
 @derive(Copy)
 pub struct Buf { priv raw: u64 }
+
+pub fn Buf.empty() -> Buf { Buf { raw: 0 } }
+pub fn Buf.is_empty(b: Buf) -> bool { b.raw == 0 }
 
 @derive(Copy)
 pub struct Pipe { priv raw: u64 }
@@ -181,6 +187,18 @@ pub fn f16_to_f32_bytes(src: [u8]) -> Vec<u8> needs { GpuSys } fails { GpuError 
 
 pub fn start_health_listener(port: u32) needs { GpuSys } fails { GpuError } {
     check(GpuSys.bc_health_start(port))?
+}
+
+pub fn install_stop_signals() needs { GpuSys } {
+    GpuSys.bc_install_stop_signals()
+}
+
+pub fn stop_requested() -> bool needs { GpuSys } {
+    GpuSys.bc_stop_requested() != 0
+}
+
+pub fn start_shard_server(port: u32, dir: str) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_shard_serve_start(port, dir))?
 }
 
 pub fn Gpu.buffer(g: Gpu, len: u64) -> Buf needs { GpuSys } fails { GpuError } {

@@ -7,8 +7,30 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+
+static volatile sig_atomic_t g_bc_stop_requested = 0;
+
+static void bc_handle_stop_signal(int sig) {
+    (void)sig;
+    g_bc_stop_requested = 1;
+}
+
+void bc_install_stop_signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = bc_handle_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Do not set SA_RESTART so blocking syscalls wake on SIGTERM/SIGINT.
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
+int32_t bc_stop_requested(void) {
+    return g_bc_stop_requested ? 1 : 0;
+}
 
 static void bc_tune_tcp(int fd) {
     int one = 1;
@@ -72,9 +94,17 @@ int32_t bc_net_listen(const uint8_t *host, size_t host_len, uint32_t port, uint6
 int32_t bc_net_accept(uint64_t listen_fd, uint64_t *out_fd) {
     int lfd = (int)(uint32_t)listen_fd;
     for (;;) {
+        if (g_bc_stop_requested) return bc_fail("shutdown requested");
+        struct pollfd pfd = { .fd = lfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 250);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return bc_fail(strerror(errno));
+        }
         int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return bc_fail(strerror(errno));
         }
         bc_tune_tcp(cfd);
@@ -163,9 +193,17 @@ int32_t bc_net_recv_all(uint64_t fd_h, uint8_t *buf, size_t len) {
     int fd = (int)(uint32_t)fd_h;
     size_t got = 0;
     while (got < len) {
+        if (g_bc_stop_requested) return bc_fail("shutdown requested");
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 250);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return bc_fail(strerror(errno));
+        }
         ssize_t n = recv(fd, buf + got, len - got, 0);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return bc_fail(strerror(errno));
         }
         if (n == 0) return bc_fail("peer closed connection");
@@ -262,9 +300,17 @@ static void *bc_health_thread(void *arg) {
         "{\"status\":\"ok\"}";
     char reqbuf[512];
     for (;;) {
+        if (g_bc_stop_requested) break;
+        struct pollfd pfd = { .fd = lfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 250);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
         int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             break;
         }
         (void)recv(cfd, reqbuf, sizeof reqbuf, 0);
@@ -286,5 +332,235 @@ int32_t bc_health_start(uint32_t port) {
         return bc_fail("failed to start worker health thread");
     }
     pthread_detach(th);
+    return 0;
+}
+
+// Lightweight background HTTP shard file server for single-download LAN distribution.
+// Serves *.gguf and *.size files from a configured directory using chunked pread +
+// POSIX_FADV_DONTNEED so serving multi-GiB shards keeps RAM and page-cache usage flat.
+typedef struct {
+    int lfd;
+    char dir[1024];
+} bc_shard_srv_arg;
+
+typedef struct {
+    int cfd;
+    char dir[1024];
+} bc_shard_conn_arg;
+
+static bool bc_valid_shard_name(const char *name) {
+    size_t n = strlen(name);
+    if (n < 6 || n > 200) return false;
+    bool ok_ext = (n > 5 && strcmp(name + n - 5, ".gguf") == 0) ||
+                  (n > 5 && strcmp(name + n - 5, ".size") == 0);
+    if (!ok_ext) return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+        if (c == '.' && i + 1 < n && name[i + 1] == '.') return false;
+    }
+    return true;
+}
+
+static int bc_send_raw_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static void *bc_shard_conn_thread(void *raw) {
+    bc_shard_conn_arg *arg = (bc_shard_conn_arg *)raw;
+    int cfd = arg->cfd;
+    char dir[1024];
+    memcpy(dir, arg->dir, sizeof dir);
+    free(arg);
+
+    char req[2048];
+    ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
+    if (n <= 0) { close(cfd); return NULL; }
+    req[n] = '\0';
+
+    char method[16] = {0}, path[512] = {0};
+    if (sscanf(req, "%15s %511s", method, path) != 2) {
+        const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        (void)bc_send_raw_all(cfd, bad, strlen(bad));
+        close(cfd);
+        return NULL;
+    }
+    bool is_head = (strcmp(method, "HEAD") == 0);
+    bool is_get = (strcmp(method, "GET") == 0);
+    if (!is_get && !is_head) {
+        const char *mna = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        (void)bc_send_raw_all(cfd, mna, strlen(mna));
+        close(cfd);
+        return NULL;
+    }
+
+    const char *name = path;
+    if (strncmp(name, "/shards/", 8) == 0) name += 8;
+    else if (name[0] == '/') name += 1;
+
+    if (!bc_valid_shard_name(name)) {
+        const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        (void)bc_send_raw_all(cfd, nf, strlen(nf));
+        close(cfd);
+        return NULL;
+    }
+
+    char full[1400];
+    snprintf(full, sizeof full, "%s/%s", dir, name);
+    int fd = open(full, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        (void)bc_send_raw_all(cfd, nf, strlen(nf));
+        close(cfd);
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        (void)bc_send_raw_all(cfd, nf, strlen(nf));
+        close(cfd);
+        return NULL;
+    }
+
+    uint64_t fsize = (uint64_t)st.st_size;
+    uint64_t start = 0;
+    bool partial = false;
+    const char *rng = strcasestr(req, "\r\nRange: bytes=");
+    if (rng) {
+        unsigned long long s = 0;
+        if (sscanf(rng + 15, "%llu-", &s) == 1 && (uint64_t)s < fsize) {
+            start = (uint64_t)s;
+            partial = true;
+        }
+    }
+    uint64_t rem = fsize - start;
+
+    char hdr[512];
+    int hlen = 0;
+    if (partial) {
+        hlen = snprintf(hdr, sizeof hdr,
+            "HTTP/1.1 206 Partial Content\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Range: bytes %llu-%llu/%llu\r\n"
+            "Content-Length: %llu\r\n"
+            "Connection: close\r\n\r\n",
+            (unsigned long long)start,
+            (unsigned long long)(fsize - 1),
+            (unsigned long long)fsize,
+            (unsigned long long)rem);
+    } else {
+        hlen = snprintf(hdr, sizeof hdr,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Length: %llu\r\n"
+            "Connection: close\r\n\r\n",
+            (unsigned long long)fsize);
+    }
+    if (hlen <= 0 || bc_send_raw_all(cfd, hdr, (size_t)hlen) != 0 || is_head) {
+        close(fd);
+        close(cfd);
+        return NULL;
+    }
+
+    const size_t chunk = 1024u * 1024u;
+    uint8_t *buf = (uint8_t *)malloc(chunk);
+    if (buf) {
+        uint64_t off = start;
+        while (rem > 0 && !g_bc_stop_requested) {
+            size_t want = rem < (uint64_t)chunk ? (size_t)rem : chunk;
+            ssize_t got = pread(fd, buf, want, (off_t)off);
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (got == 0) break;
+            if (bc_send_raw_all(cfd, buf, (size_t)got) != 0) break;
+            (void)posix_fadvise(fd, (off_t)off, (off_t)got, POSIX_FADV_DONTNEED);
+            off += (uint64_t)got;
+            rem -= (uint64_t)got;
+        }
+        free(buf);
+    }
+    close(fd);
+    close(cfd);
+    return NULL;
+}
+
+static void *bc_shard_serve_thread(void *raw) {
+    bc_shard_srv_arg *srv = (bc_shard_srv_arg *)raw;
+    int lfd = srv->lfd;
+    char dir[1024];
+    memcpy(dir, srv->dir, sizeof dir);
+    free(srv);
+
+    for (;;) {
+        if (g_bc_stop_requested) break;
+        struct pollfd pfd = { .fd = lfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 250);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
+        bc_tune_tcp(cfd);
+        bc_shard_conn_arg *carg = (bc_shard_conn_arg *)calloc(1, sizeof *carg);
+        if (!carg) { close(cfd); continue; }
+        carg->cfd = cfd;
+        memcpy(carg->dir, dir, sizeof carg->dir);
+        pthread_t th;
+        if (pthread_create(&th, NULL, bc_shard_conn_thread, carg) == 0) {
+            pthread_detach(th);
+        } else {
+            free(carg);
+            close(cfd);
+        }
+    }
+    close(lfd);
+    return NULL;
+}
+
+int32_t bc_shard_serve_start(uint32_t port, const uint8_t *dir, size_t dir_len) {
+    if (port == 0 || dir_len == 0 || dir_len >= 1024) return bc_fail("invalid shard server args");
+    uint64_t lfd = 0;
+    const uint8_t any[7] = "0.0.0.0";
+    if (bc_net_listen(any, 7, port, &lfd) != 0) return -1;
+    bc_shard_srv_arg *arg = (bc_shard_srv_arg *)calloc(1, sizeof *arg);
+    if (!arg) {
+        close((int)(uint32_t)lfd);
+        return bc_fail("out of memory");
+    }
+    arg->lfd = (int)(uint32_t)lfd;
+    memcpy(arg->dir, dir, dir_len);
+    arg->dir[dir_len] = '\0';
+    pthread_t th;
+    if (pthread_create(&th, NULL, bc_shard_serve_thread, arg) != 0) {
+        close(arg->lfd);
+        free(arg);
+        return bc_fail("failed to start shard server thread");
+    }
+    pthread_detach(th);
+    fprintf(stderr, "llama-blood-server: serving shards from %s on http://0.0.0.0:%u/shards/\n",
+            arg->dir, port);
     return 0;
 }

@@ -145,6 +145,9 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
                 json(200, "{\"input_tokens\":${a.prompt.len()}}")
             } else {
                 en.last_active_s = created
+                if en.gr.has_peers() {
+                    en.gr.ensure_peers(20u32) catch { bcpp.GpuError { message } => fail Refused { status: 503, message: message } }
+                }
                 if en.gr.sleeping {
                     en.gr.wake() catch { bcpp.GpuError { message } => fail Refused { status: 500, message: message } }
                 }

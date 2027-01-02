@@ -156,6 +156,13 @@ priv fn shard_add_ref(r: TensorRef, mut seen: Map<u64, u64>, mut src_offs: Vec<u
 /// `output_norm` + `output` if `layer_end == config.layers`) into a compact GPU buffer.
 /// Allows large models (Qwen3-8B / 14B / 32B) to run across multiple smaller-VRAM GPUs.
 pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> Model needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    Model.open_shard_ex(g, path, layer_start, layer_end, true)?
+}
+
+/// Opens metadata, tokenizer header, and shard tensor plan for layers `[layer_start, layer_end)`.
+/// When `load_weights` is false (e.g. `--start-sleeping`), allocates zero GPU memory and leaves
+/// `Model.buf` empty until `Graph.wake()` loads the shard from disk.
+pub fn Model.open_shard_ex(g: Gpu, path: str, layer_start: u32, layer_end: u32, load_weights: bool) -> Model needs { GpuSys, std.sys.Fs } fails { GpuError } {
     let st = try { std.sys.Fs.stat(path.clone())? } catch {
         std.sys.IoError { kind, path: p } => fail GpuError { message: "cannot stat $p: $kind" }
     }
@@ -168,7 +175,22 @@ pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> 
         fail GpuError { message: "invalid shard layer range [$layer_start, $end) for model with ${c.layers} layers" }
     }
     if layer_start == 0 && end == c.layers && c.n_experts == 0 {
-        return Model.open(g, path)?
+        if load_weights {
+            return Model.open(g, path)?
+        }
+        let head_bytes = head.len()
+        return Model {
+            config: meta.config,
+            buf: Buf.empty(),
+            file_len: file_len,
+            head: head,
+            head_bytes: head_bytes,
+            weights: meta.weights,
+            names: meta.names,
+            refs: meta.refs,
+            shard: .None,
+            path: path.clone(),
+        }
     }
 
     let has_embed = layer_start == 0
@@ -215,7 +237,11 @@ pub fn Model.open_shard(g: Gpu, path: str, layer_start: u32, layer_end: u32) -> 
     } else { none }
 
     let total_bytes = (cur + 255u64) & ~255u64
-    let buf = g.load_file_slices(path.clone(), src_offs, dst_offs, lens, total_bytes)?
+    let buf = if load_weights {
+        g.load_file_slices(path.clone(), src_offs, dst_offs, lens, total_bytes)?
+    } else {
+        Buf.empty()
+    }
     let head_bytes = head.len()
     Model {
         config: c,

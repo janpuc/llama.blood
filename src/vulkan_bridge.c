@@ -107,6 +107,7 @@ typedef struct {
     float timestamp_period;
     uint32_t timestamp_valid_bits;
     bool has_ext_mem_host;
+    bool prefer_gtt;
     uint64_t host_align;
     VkBuffer exp_stg_buf;
     VkDeviceMemory exp_stg_mem;
@@ -269,6 +270,29 @@ static void bc_lib_unref(bc_lib *l) {
     if (atomic_fetch_sub(&l->refs, 1) != 1) return;
     bc_dev_unref(l->dev);
     free(l);
+}
+
+static uint64_t bc_read_amdgpu_sysfs(const char *leaf) {
+    char path[128];
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "/sys/class/drm/card%d/device/%s", i, leaf);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        unsigned long long v = 0;
+        int ok = (fscanf(f, "%llu", &v) == 1);
+        fclose(f);
+        if (ok && v > 0) return (uint64_t)v;
+    }
+    return 0;
+}
+
+static uint64_t bc_read_amdgpu_gtt_total(void) {
+    uint64_t v = bc_read_amdgpu_sysfs("mem_info_gtt_total");
+    return v > 0 ? v : UINT64_MAX;
+}
+
+static uint64_t bc_read_amdgpu_vram_total(void) {
+    return bc_read_amdgpu_sysfs("mem_info_vram_total");
 }
 
 static int32_t bc_find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t type_bits,
@@ -512,6 +536,31 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     }
     d->total_mem = dev_local_sum ? dev_local_sum : any_sum;
 
+    // On small-VRAM unified APUs (e.g. AMD Vega 11 RADV RAVEN with 256 MiB VRAM carve-out
+    // + 8 GiB GTT), DEVICE_LOCAL memory maps to AMDGPU_GEM_DOMAIN_VRAM | GTT and fills the
+    // 256 MiB VRAM carve-out, starving GPU VM page tables (-ENOMEM BO_VA). Prefer pure
+    // uncached Write-Combined GTT (HOST_VISIBLE | HOST_COHERENT without DEVICE_LOCAL or
+    // HOST_CACHED) which keeps pod VRAM <= 16 MiB at full un-snooped GPU read bandwidth.
+    bool has_pure_gtt_wc = false;
+    for (uint32_t i = 0; i < d->mem_props.memoryTypeCount; i++) {
+        VkMemoryPropertyFlags pf = d->mem_props.memoryTypes[i].propertyFlags;
+        if ((pf & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+            !(pf & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT))) {
+            has_pure_gtt_wc = true;
+            break;
+        }
+    }
+    uint64_t sysfs_vram = bc_read_amdgpu_vram_total();
+    bool small_vram_apu = (p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) &&
+                          has_pure_gtt_wc &&
+                          ((dev_local_sum > 0 && dev_local_sum <= 1024ull * 1024ull * 1024ull) ||
+                           (sysfs_vram > 0 && sysfs_vram <= 1024ull * 1024ull * 1024ull));
+    const char *env_gtt = getenv("LLAMA_BLOOD_VK_PREFER_GTT");
+    if (env_gtt && strcmp(env_gtt, "1") == 0) d->prefer_gtt = has_pure_gtt_wc;
+    else if (env_gtt && strcmp(env_gtt, "0") == 0) d->prefer_gtt = false;
+    else d->prefer_gtt = small_vram_apu;
+
     // Query and enable required Vulkan 1.2 features.
     VkPhysicalDeviceVulkan12Features f12_avail = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceFeatures2 f2_avail = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12_avail };
@@ -649,8 +698,9 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
 
     *out_dev = bc_handle(d);
     *out_queue = bc_handle(q);
-    fprintf(stderr, "llama-blood-vk: %s (wave%u, ext_mem_host=%d, mem_types=%u)\n",
-            p2.properties.deviceName, d->subgroup_size, d->has_ext_mem_host ? 1 : 0, d->mem_props.memoryTypeCount);
+    fprintf(stderr, "llama-blood-vk: %s (wave%u, ext_mem_host=%d, prefer_gtt=%d, mem_types=%u)\n",
+            p2.properties.deviceName, d->subgroup_size, d->has_ext_mem_host ? 1 : 0,
+            d->prefer_gtt ? 1 : 0, d->mem_props.memoryTypeCount);
     for (uint32_t i = 0; i < d->mem_props.memoryTypeCount; i++) {
         uint32_t h = d->mem_props.memoryTypes[i].heapIndex;
         fprintf(stderr, "llama-blood-vk:   mt[%u] heap=%u (%.0f MiB) flags=0x%x\n",
@@ -658,22 +708,6 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
                 d->mem_props.memoryTypes[i].propertyFlags);
     }
     return 0;
-}
-
-static uint64_t bc_read_amdgpu_gtt_total(void) {
-    const char *paths[2] = {
-        "/sys/class/drm/card0/device/mem_info_gtt_total",
-        "/sys/class/drm/card1/device/mem_info_gtt_total",
-    };
-    for (int i = 0; i < 2; i++) {
-        FILE *f = fopen(paths[i], "r");
-        if (!f) continue;
-        unsigned long long v = 0;
-        int ok = (fscanf(f, "%llu", &v) == 1);
-        fclose(f);
-        if (ok && v > 0) return (uint64_t)v;
-    }
-    return UINT64_MAX;
 }
 
 uint64_t bc_device_info(uint64_t dev, uint32_t what) {
@@ -816,8 +850,16 @@ static int32_t bc_try_import_host_map(bc_dev *d, void *m, size_t map_len, uint64
     VkMemoryRequirements mr;
     d->GetBufferMemoryRequirements(d->dev, buf, &mr);
     uint32_t bits = mr.memoryTypeBits & hp.memoryTypeBits;
-    int32_t mt = bc_find_mem_type(&d->mem_props, bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    int32_t mt = -1;
+    if (d->prefer_gtt) {
+        mt = bc_find_mem_type(&d->mem_props, bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                              0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt < 0) mt = bc_find_mem_type(&d->mem_props, bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                          0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    } else {
+        mt = bc_find_mem_type(&d->mem_props, bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
     if (mt < 0) mt = bc_find_mem_type(&d->mem_props, bits, 0, 0, 0);
     if (mt < 0 || mr.size > map_len) {
         d->DestroyBuffer(d->dev, buf, NULL);
@@ -880,13 +922,47 @@ static int32_t bc_try_import_host_map(bc_dev *d, void *m, size_t map_len, uint64
     return 0;
 }
 
+static int32_t bc_alloc_gpu_buf(bc_dev *d, uint64_t len, bc_buf **out) {
+    if (d->prefer_gtt) {
+        // Pure Write-Combined GTT (e.g. RADV mt[2]: HOST_VISIBLE | HOST_COHERENT, no DEVICE_LOCAL,
+        // no HOST_CACHED) avoids the 256 MiB VRAM carve-out while keeping full un-snooped GPU bandwidth
+        // and allowing direct host pread without staging DMA buffers.
+        if (bc_alloc_buf(d, len,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         0,
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                         out) == 0) {
+            return 0;
+        }
+        return bc_alloc_buf(d, len,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            0,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                            out);
+    }
+    // Discrete GPUs / large-VRAM APUs / Lavapipe: prefer pure DEVICE_LOCAL via staged DMA upload,
+    // falling back cleanly to HOST_VISIBLE non-cached WC GTT (or Lavapipe HOST_VISIBLE).
+    if (bc_alloc_buf(d, len,
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                     0,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, out) == 0) {
+        return 0;
+    }
+    return bc_alloc_buf(d, len,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT, out);
+}
+
 static int32_t bc_staging_transfer(bc_dev *d, bc_buf *dev_buf, uint64_t off, uint8_t *host_ptr, size_t len, bool to_device) {
     if (len == 0) return 0;
     const size_t chunk_cap = len < (16u * 1024u * 1024u) ? len : (16u * 1024u * 1024u);
     bc_buf *stg = NULL;
+    VkMemoryPropertyFlags pref = to_device ? 0 : VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    VkMemoryPropertyFlags avoid = d->prefer_gtt ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0;
     if (bc_alloc_buf(d, chunk_cap,
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                     0, 0, &stg) != 0) {
+                     pref, avoid, &stg) != 0) {
         return -1;
     }
     if (!stg->mapped) {
@@ -961,20 +1037,9 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
         return 0;
     }
 
-    // Prefer pure DEVICE_LOCAL (no HOST_VISIBLE / RADEON_FLAG_NO_CPU_ACCESS) via staged DMA upload
-    // so GPU shaders get full un-snooped VRAM/GTT L2-cached read bandwidth on AMD APUs.
-    // Falls back cleanly to HOST_VISIBLE non-cached WC GTT (or Lavapipe HOST_VISIBLE).
-    if (bc_alloc_buf(d, map_len,
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                     0,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &b) != 0) {
-        if (bc_alloc_buf(d, map_len,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &b) != 0) {
-            munmap(m, map_len);
-            return -1;
-        }
+    if (bc_alloc_gpu_buf(d, map_len, &b) != 0) {
+        munmap(m, map_len);
+        return -1;
     }
     b->is_readonly = true;
     int32_t up_rc = 0;
@@ -1032,17 +1097,9 @@ int32_t bc_load_file_slices(uint64_t dev, const uint8_t *path, size_t path_len,
 
     size_t buf_len = (size_t)((total_bytes + 63ull) & ~63ull);
     bc_buf *b = NULL;
-    if (bc_alloc_buf(d, buf_len,
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                     0,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &b) != 0) {
-        if (bc_alloc_buf(d, buf_len,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &b) != 0) {
-            close(fd);
-            return -1;
-        }
+    if (bc_alloc_gpu_buf(d, buf_len, &b) != 0) {
+        close(fd);
+        return -1;
     }
     b->is_readonly = true;
 
@@ -1407,14 +1464,19 @@ int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
     if (!d) return bc_fail("not a device");
     bc_buf *b = NULL;
     if (len >= 1048576) {
-        // Large GPU buffers (KV cache, scratch): prefer pure DEVICE_LOCAL, fallback to non-cached WC GTT.
-        if (bc_alloc_buf(d, len, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &b) != 0) {
-            if (bc_alloc_buf(d, len,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &b) != 0) {
-                return -1;
-            }
+        if (bc_alloc_gpu_buf(d, len, &b) != 0) {
+            return -1;
+        }
+    } else if (d->prefer_gtt) {
+        // On small-VRAM unified APUs keep all scratch/small buffers out of VRAM too:
+        // > 64 KiB -> pure WC GTT; <= 64 KiB -> cached pure GTT for fast CPU readback.
+        VkMemoryPropertyFlags pref = len <= 65536 ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0;
+        VkMemoryPropertyFlags avoid = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                      (len > 65536 ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0);
+        if (bc_alloc_buf(d, len,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         pref, avoid, &b) != 0) {
+            return -1;
         }
     } else {
         VkMemoryPropertyFlags avoid = len > 65536 ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0;
@@ -1459,8 +1521,14 @@ int32_t bc_buffer_read(uint64_t buf, uint64_t off, uint8_t *dst, size_t len) {
         return 0;
     }
     if (b->mapped) {
-        memcpy(dst, b->mapped + off, len);
-        return 0;
+        VkMemoryPropertyFlags pf = b->dev->mem_props.memoryTypes[b->mem_type].propertyFlags;
+        if ((pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) || len <= 16384) {
+            memcpy(dst, b->mapped + off, len);
+            return 0;
+        }
+        // Large CPU readbacks from uncached Write-Combined GTT (e.g. 607 KiB logits or 4 MiB
+        // prefill hidden state) are ~50 MB/s via direct memcpy; copy via cached staging instead.
+        return bc_staging_transfer(b->dev, b, off, dst, len, false);
     }
     return bc_staging_transfer(b->dev, b, off, dst, len, false);
 }

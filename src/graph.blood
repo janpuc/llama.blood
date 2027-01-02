@@ -27,6 +27,7 @@ pub struct Graph {
     pub moe_k_override: u32 = 0
     priv path: str
     priv shard: Option<ShardPlan>
+    priv peer_addrs: Vec<str>
     priv peers: Vec<FabricPeer>
     priv remote_logits: Vec<Vec<f32>>
     priv moe_pipes: Option<MoePipes>
@@ -136,6 +137,10 @@ pub fn Graph.open_moe(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agen
 }
 
 pub fn Graph.open_moe_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32, kv_q8: bool, expert_cache_mb: u32, expert_ram_mb: u32) -> Graph needs { GpuSys } fails { GpuError } {
+    Graph.open_moe_opts(g, m, max_prefix, max_tail, max_agents, kv_q8, expert_cache_mb, expert_ram_mb, false)?
+}
+
+pub fn Graph.open_moe_opts(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32, kv_q8: bool, expert_cache_mb: u32, expert_ram_mb: u32, start_sleeping: bool) -> Graph needs { GpuSys } fails { GpuError } {
     let c = m.config
     if max_agents == 0 || max_agents > 16 { fail GpuError { message: "max_agents must be 1 to 16, got $max_agents" } }
     let rows = if max_agents > 8 { 16u32 } else if max_agents > 1 { 8u32 } else { 1u32 }
@@ -148,7 +153,7 @@ pub fn Graph.open_moe_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_a
     let moe_pipes: Option<MoePipes> = if is_moe { .Some(MoePipes.open(g, s)?) } else { .None }
     let min_slots = if is_moe { std.num.max(16u32, c.n_experts_used * 2u32) } else { 0u32 }
     let moe_cache: Option<ExpertCache> = if is_moe {
-        .Some(ExpertCache.open_ex(g, m.path.clone(), m.weights.layers, expert_cache_mb, expert_ram_mb, min_slots)?)
+        .Some(ExpertCache.open_opts(g, m.path.clone(), m.weights.layers, expert_cache_mb, expert_ram_mb, min_slots, start_sleeping)?)
     } else { .None }
 
     // inv_freq[i] = base^(-2i/D) / rope_freqs[i], in f64 like tests/ref_numpy.py. Without
@@ -156,7 +161,16 @@ pub fn Graph.open_moe_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_a
     let half = c.head_dim.to_u64() / 2
     let rf: Vec<u8> = Vec.filled(half * 4, 0u8)
     let scaled = m.weights.rope_freqs.n_in != 0
-    if scaled { m.buf.read(m.weights.rope_freqs.off, mut rf)? }
+    if scaled {
+        if !m.buf.is_empty() {
+            m.buf.read(m.weights.rope_freqs.off, mut rf)?
+        } else {
+            let src_off = if m.shard is .Some(sp) && sp.src_offs.len() > 0 { sp.src_offs[0] } else { m.weights.rope_freqs.off }
+            let tmp = g.load_file_slices(m.path.clone(), [src_off], [0u64], [half * 4], half * 4)?
+            tmp.read(0, mut rf)?
+            tmp.release()
+        }
+    }
     let inv: Vec<u8> = []
     let ln_base = std.f64.ln(c.rope_base.to_f64())
     for i in 0u64..half {
@@ -165,8 +179,6 @@ pub fn Graph.open_moe_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_a
         let val = std.f64.exp(-step * ln_base) / f
         inv.push_u32_le(val.to_f32().to_bits())
     }
-    let inv_freq = g.buffer(half * 4)?
-    inv_freq.write(0, inv)?
     let inv_copy = inv.clone()
 
     let layer_start = if m.shard is .Some(sp) { sp.layer_start } else { 0u32 }
@@ -211,6 +223,81 @@ pub fn Graph.open_moe_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_a
     let moe_in_bytes = if is_moe { nb * e * 4 } else { 16u64 }
     let moe_idx_bytes = if is_moe { nb * k_used * 4 } else { 16u64 }
     let max_parts = (cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
+    if start_sleeping {
+        return Graph {
+            config: c,
+            max_prefix: max_prefix,
+            max_tail: max_tail,
+            max_agents: max_agents,
+            prefix_len: 0,
+            last_gpu_ns: 0,
+            sleeping: true,
+            kv_q8: kv_q8,
+            layer_start: layer_start,
+            layer_end: layer_end,
+            has_embed: has_embed,
+            has_head: has_head,
+            is_moe: is_moe,
+            path: m.path.clone(),
+            shard: move shard,
+            peer_addrs: [],
+            peers: [],
+            remote_logits: [],
+            moe_pipes: moe_pipes,
+            moe_cache: move moe_cache,
+            moe_router: Buf.empty(),
+            moe_tmp: Buf.empty(),
+            moe_in: Buf.empty(),
+            moe_rows: Buf.empty(),
+            moe_weights: Buf.empty(),
+            inv_freq_bytes: inv_copy,
+            g: g,
+            w: Buf.empty(),
+            layers: m.weights.layers.clone(),
+            token_embd: m.weights.token_embd,
+            output_norm: m.weights.output_norm,
+            output: m.weights.output,
+            rows: rows,
+            cap_p: cap_p,
+            cap_t: cap_t,
+            shape: s,
+            ops: p.ops,
+            attn: p.attn,
+            tail: p.tail,
+            mm: p.mm,
+            mm_pre: mm_pre,
+            inv_freq: Buf.empty(),
+            shared_k: Buf.empty(),
+            shared_v: Buf.empty(),
+            tail_k: Buf.empty(),
+            tail_v: Buf.empty(),
+            x: Buf.empty(),
+            xn: Buf.empty(),
+            q: Buf.empty(),
+            qr: Buf.empty(),
+            k: Buf.empty(),
+            v: Buf.empty(),
+            att: Buf.empty(),
+            o: Buf.empty(),
+            gate: Buf.empty(),
+            up: Buf.empty(),
+            act: Buf.empty(),
+            logits: Buf.empty(),
+            part_o: Buf.empty(),
+            part_ms: Buf.empty(),
+            tokens: Buf.empty(),
+            pos: Buf.empty(),
+            row_base: Buf.empty(),
+            tail_len: Buf.empty(),
+            argmax: Buf.empty(),
+            io: [],
+            eog: [128001u32, 128008, 128009],
+            sizes: [],
+        }
+    }
+
+    let inv_freq = g.buffer(half * 4)?
+    inv_freq.write(0, inv)?
     let gr = Graph {
         config: c,
         max_prefix: max_prefix,
@@ -227,6 +314,7 @@ pub fn Graph.open_moe_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_a
         is_moe: is_moe,
         path: m.path.clone(),
         shard: move shard,
+        peer_addrs: [],
         peers: [],
         remote_logits: [],
         moe_pipes: moe_pipes,
@@ -286,39 +374,82 @@ pub fn Graph.open_moe_ex(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_a
     gr
 }
 
-/// Connects this coordinator stage (`[0, L1)`) to downstream worker stages covering `[L1, layers)`.
-pub fn Graph.attach_peers(mut gr: Graph, peer_addrs: [str], retries: u32) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+/// Records downstream worker addresses for lazy connection on first wake (and reconnects
+/// automatically if a worker restarts while sleeping).
+pub fn Graph.set_peer_addrs(mut gr: Graph, peer_addrs: [str]) fails { GpuError } {
     if !gr.has_embed {
         fail GpuError { message: "fabric coordinator must start at layer 0, got ${gr.layer_start}" }
     }
     if gr.has_head {
         fail GpuError { message: "fabric coordinator already owns all ${gr.config.layers} layers; set --layer-end" }
     }
+    gr.peer_addrs = peer_addrs.to_vec()
+}
+
+pub fn Graph.has_peers(gr: Graph) -> bool { gr.peers.len() > 0 || gr.peer_addrs.len() > 0 }
+
+priv fn Graph.disconnect_peers(mut gr: Graph) needs { GpuSys } {
+    for p in gr.peers {
+        net_close(p.fd)
+    }
+    gr.peers.clear()
+}
+
+/// Ensures every configured fabric peer is connected and responsive, reconnecting if any worker
+/// was not yet ready at startup or restarted while sleeping.
+pub fn Graph.ensure_peers(mut gr: Graph, retries: u32) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    if gr.peer_addrs.len() == 0 { return }
+    if gr.peers.len() == gr.peer_addrs.len() {
+        let all_ok = true
+        for p in gr.peers {
+            try {
+                p.rpc_simple(OP_PING, 0u32)?
+            } catch {
+                _ => { all_ok = false; break }
+            }
+        }
+        if all_ok { return }
+        std.sys.Stdio.eprintln("fabric: peer disconnected or restarted, reconnecting...")
+        gr.disconnect_peers()
+    }
     let c = gr.config
     let expected = gr.layer_end
     let connected: Vec<FabricPeer> = []
-    for addr in peer_addrs {
-        let p = FabricPeer.connect(addr.clone(), retries)?
-        if p.info.total_layers != c.layers || p.info.n_embd != c.n_embd || (p.info.layer_end == c.layers && p.info.n_vocab != c.n_vocab) {
-            net_close(p.fd)
-            fail GpuError { message: "fabric peer $addr model mismatch (layers=${p.info.total_layers}, n_embd=${p.info.n_embd}, n_vocab=${p.info.n_vocab})" }
+    try {
+        for addr in gr.peer_addrs {
+            let p = FabricPeer.connect(addr.clone(), retries)?
+            if p.info.total_layers != c.layers || p.info.n_embd != c.n_embd || (p.info.layer_end == c.layers && p.info.n_vocab != c.n_vocab) {
+                net_close(p.fd)
+                fail GpuError { message: "fabric peer $addr model mismatch (layers=${p.info.total_layers}, n_embd=${p.info.n_embd}, n_vocab=${p.info.n_vocab})" }
+            }
+            if p.info.kv_q8 != gr.kv_q8 {
+                net_close(p.fd)
+                fail GpuError { message: "fabric peer $addr kv_q8 mismatch (peer=${p.info.kv_q8}, coordinator=${gr.kv_q8})" }
+            }
+            if p.info.layer_start != expected {
+                net_close(p.fd)
+                fail GpuError { message: "fabric peer $addr starts at layer ${p.info.layer_start}, expected $expected" }
+            }
+            expected = p.info.layer_end
+            connected.push(move p)
         }
-        if p.info.kv_q8 != gr.kv_q8 {
-            net_close(p.fd)
-            fail GpuError { message: "fabric peer $addr kv_q8 mismatch (peer=${p.info.kv_q8}, coordinator=${gr.kv_q8})" }
+        if expected != c.layers {
+            fail GpuError { message: "fabric pipeline ends at layer $expected, model has ${c.layers} layers" }
         }
-        if p.info.layer_start != expected {
-            net_close(p.fd)
-            fail GpuError { message: "fabric peer $addr starts at layer ${p.info.layer_start}, expected $expected" }
+    } catch {
+        err => {
+            for p in connected { net_close(p.fd) }
+            fail err
         }
-        expected = p.info.layer_end
-        connected.push(move p)
-    }
-    if expected != c.layers {
-        fail GpuError { message: "fabric pipeline ends at layer $expected, model has ${c.layers} layers" }
     }
     gr.peers = move connected
     std.sys.Stdio.eprintln("fabric: connected ${gr.peers.len()} peers, covering layers [0..${c.layers}) (local [0..${gr.layer_end}))")
+}
+
+/// Connects this coordinator stage (`[0, L1)`) to downstream worker stages covering `[L1, layers)`.
+pub fn Graph.attach_peers(mut gr: Graph, peer_addrs: [str], retries: u32) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    gr.set_peer_addrs(peer_addrs)?
+    gr.ensure_peers(retries)?
 }
 
 /// True when all local MoE experts are permanently GPU-addressable (1-CB fused GPU-routed path).
@@ -348,39 +479,38 @@ pub fn Graph.moe_stats(gr: Graph) -> (u64, u64) {
 /// Records the model file path so `sleep` and `wake` can release and re-map GPU buffers.
 pub fn Graph.set_sleep_path(mut gr: Graph, path: str) { gr.path = path.clone() }
 
-/// Releases local GPU buffers while keeping compiled pipelines warm.
-pub fn Graph.sleep_local(mut gr: Graph) needs { GpuSys } {
-    if gr.sleeping || gr.path.is_empty() { return }
-    gr.w.release()
-    gr.inv_freq.release()
-    gr.shared_k.release()
-    gr.shared_v.release()
-    gr.tail_k.release()
-    gr.tail_v.release()
-    gr.x.release()
-    gr.xn.release()
-    gr.q.release()
-    gr.qr.release()
-    gr.k.release()
-    gr.v.release()
-    gr.att.release()
-    gr.o.release()
-    gr.gate.release()
-    gr.up.release()
-    gr.act.release()
-    gr.logits.release()
-    gr.part_o.release()
-    gr.part_ms.release()
-    gr.tokens.release()
-    gr.pos.release()
-    gr.row_base.release()
-    gr.tail_len.release()
-    gr.argmax.release()
-    gr.moe_router.release()
-    gr.moe_tmp.release()
-    gr.moe_in.release()
-    gr.moe_rows.release()
-    gr.moe_weights.release()
+/// Releases local GPU buffers unconditionally (safe even after a partial wake failure).
+priv fn Graph.release_local_bufs(mut gr: Graph) needs { GpuSys } {
+    gr.w.release(); gr.w = Buf.empty()
+    gr.inv_freq.release(); gr.inv_freq = Buf.empty()
+    gr.shared_k.release(); gr.shared_k = Buf.empty()
+    gr.shared_v.release(); gr.shared_v = Buf.empty()
+    gr.tail_k.release(); gr.tail_k = Buf.empty()
+    gr.tail_v.release(); gr.tail_v = Buf.empty()
+    gr.x.release(); gr.x = Buf.empty()
+    gr.xn.release(); gr.xn = Buf.empty()
+    gr.q.release(); gr.q = Buf.empty()
+    gr.qr.release(); gr.qr = Buf.empty()
+    gr.k.release(); gr.k = Buf.empty()
+    gr.v.release(); gr.v = Buf.empty()
+    gr.att.release(); gr.att = Buf.empty()
+    gr.o.release(); gr.o = Buf.empty()
+    gr.gate.release(); gr.gate = Buf.empty()
+    gr.up.release(); gr.up = Buf.empty()
+    gr.act.release(); gr.act = Buf.empty()
+    gr.logits.release(); gr.logits = Buf.empty()
+    gr.part_o.release(); gr.part_o = Buf.empty()
+    gr.part_ms.release(); gr.part_ms = Buf.empty()
+    gr.tokens.release(); gr.tokens = Buf.empty()
+    gr.pos.release(); gr.pos = Buf.empty()
+    gr.row_base.release(); gr.row_base = Buf.empty()
+    gr.tail_len.release(); gr.tail_len = Buf.empty()
+    gr.argmax.release(); gr.argmax = Buf.empty()
+    gr.moe_router.release(); gr.moe_router = Buf.empty()
+    gr.moe_tmp.release(); gr.moe_tmp = Buf.empty()
+    gr.moe_in.release(); gr.moe_in = Buf.empty()
+    gr.moe_rows.release(); gr.moe_rows = Buf.empty()
+    gr.moe_weights.release(); gr.moe_weights = Buf.empty()
     if std.mem.take(mut gr.moe_cache) is .Some(ec) {
         ec.sleep()
         gr.moe_cache = .Some(move ec)
@@ -389,11 +519,25 @@ pub fn Graph.sleep_local(mut gr: Graph) needs { GpuSys } {
     gr.sleeping = true
 }
 
+/// Releases local GPU buffers while keeping compiled pipelines warm.
+pub fn Graph.sleep_local(mut gr: Graph) needs { GpuSys } {
+    if gr.sleeping || gr.path.is_empty() { return }
+    gr.release_local_bufs()
+}
+
 /// Releases all GPU buffers locally and across connected pipeline peers.
 pub fn Graph.sleep(mut gr: Graph) needs { GpuSys } {
     gr.sleep_local()
+    let any_err = false
     for p in gr.peers {
-        let _ = try p.rpc_simple(OP_SLEEP, 0u32)
+        try {
+            p.rpc_simple(OP_SLEEP, 0u32)?
+        } catch {
+            _ => { any_err = true }
+        }
+    }
+    if any_err {
+        gr.disconnect_peers()
     }
 }
 
@@ -420,54 +564,61 @@ priv fn Graph.wake_local(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     let moe_idx_bytes = if gr.is_moe { nb * k_used * 4 } else { 16u64 }
     let max_parts = (gr.cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
 
-    match gr.shard {
-        .Some(sp) => {
-            gr.w = gr.g.load_file_slices(gr.path.clone(), sp.src_offs, sp.dst_offs, sp.lens, sp.total_bytes)?
-        }
-        .None => {
-            let fl: u64 = 0
-            gr.w = gr.g.map_file(gr.path.clone(), mut fl)?
-        }
-    }
-    gr.inv_freq = gr.g.buffer(gr.inv_freq_bytes.len())?
-    gr.inv_freq.write(0, gr.inv_freq_bytes)?
-    gr.shared_k = gr.g.buffer(shared_bytes)?
-    gr.shared_v = gr.g.buffer(shared_bytes)?
-    gr.tail_k = gr.g.buffer(tail_bytes)?
-    gr.tail_v = gr.g.buffer(tail_bytes)?
-    gr.x = gr.g.buffer(nb * e * 4)?
-    gr.xn = gr.g.buffer(nb * e * 4)?
-    gr.q = gr.g.buffer(nb * hd * 4)?
-    gr.qr = gr.g.buffer(nb * hd * 4)?
-    gr.k = gr.g.buffer(nb * gd * 4)?
-    gr.v = gr.g.buffer(nb * gd * 4)?
-    gr.att = gr.g.buffer(nb * hd * 4)?
-    gr.o = gr.g.buffer(nb * e * 4)?
-    gr.gate = gr.g.buffer(nb * f * 4)?
-    gr.up = gr.g.buffer(nb * f * 4)?
-    gr.act = gr.g.buffer(nb * f * 4)?
-    gr.logits = gr.g.buffer(logits_bytes)?
-    gr.part_o = gr.g.buffer(max_parts * r * hd * 4)?
-    gr.part_ms = gr.g.buffer(max_parts * r * c.heads.to_u64() * 8)?
-    gr.tokens = gr.g.buffer(nb * 4)?
-    gr.pos = gr.g.buffer(nb * 4)?
-    gr.row_base = gr.g.buffer(nb * 4)?
-    gr.tail_len = gr.g.buffer(r * 4)?
-    gr.argmax = gr.g.buffer(logits_r * 4)?
-    gr.moe_router = gr.g.buffer(moe_router_bytes)?
-    gr.moe_tmp = gr.g.buffer(moe_tmp_bytes)?
-    gr.moe_in = gr.g.buffer(moe_in_bytes)?
-    gr.moe_rows = gr.g.buffer(moe_idx_bytes)?
-    gr.moe_weights = gr.g.buffer(moe_idx_bytes)?
-    if std.mem.take(mut gr.moe_cache) is .Some(ec) {
-        try {
-            ec.wake(gr.g)?
-            gr.moe_cache = .Some(move ec)
-        } catch {
-            err => {
-                gr.moe_cache = .Some(move ec)
-                fail err
+    try {
+        match gr.shard {
+            .Some(sp) => {
+                gr.w = gr.g.load_file_slices(gr.path.clone(), sp.src_offs, sp.dst_offs, sp.lens, sp.total_bytes)?
             }
+            .None => {
+                let fl: u64 = 0
+                gr.w = gr.g.map_file(gr.path.clone(), mut fl)?
+            }
+        }
+        gr.inv_freq = gr.g.buffer(gr.inv_freq_bytes.len())?
+        gr.inv_freq.write(0, gr.inv_freq_bytes)?
+        gr.shared_k = gr.g.buffer(shared_bytes)?
+        gr.shared_v = gr.g.buffer(shared_bytes)?
+        gr.tail_k = gr.g.buffer(tail_bytes)?
+        gr.tail_v = gr.g.buffer(tail_bytes)?
+        gr.x = gr.g.buffer(nb * e * 4)?
+        gr.xn = gr.g.buffer(nb * e * 4)?
+        gr.q = gr.g.buffer(nb * hd * 4)?
+        gr.qr = gr.g.buffer(nb * hd * 4)?
+        gr.k = gr.g.buffer(nb * gd * 4)?
+        gr.v = gr.g.buffer(nb * gd * 4)?
+        gr.att = gr.g.buffer(nb * hd * 4)?
+        gr.o = gr.g.buffer(nb * e * 4)?
+        gr.gate = gr.g.buffer(nb * f * 4)?
+        gr.up = gr.g.buffer(nb * f * 4)?
+        gr.act = gr.g.buffer(nb * f * 4)?
+        gr.logits = gr.g.buffer(logits_bytes)?
+        gr.part_o = gr.g.buffer(max_parts * r * hd * 4)?
+        gr.part_ms = gr.g.buffer(max_parts * r * c.heads.to_u64() * 8)?
+        gr.tokens = gr.g.buffer(nb * 4)?
+        gr.pos = gr.g.buffer(nb * 4)?
+        gr.row_base = gr.g.buffer(nb * 4)?
+        gr.tail_len = gr.g.buffer(r * 4)?
+        gr.argmax = gr.g.buffer(logits_r * 4)?
+        gr.moe_router = gr.g.buffer(moe_router_bytes)?
+        gr.moe_tmp = gr.g.buffer(moe_tmp_bytes)?
+        gr.moe_in = gr.g.buffer(moe_in_bytes)?
+        gr.moe_rows = gr.g.buffer(moe_idx_bytes)?
+        gr.moe_weights = gr.g.buffer(moe_idx_bytes)?
+        if std.mem.take(mut gr.moe_cache) is .Some(ec) {
+            try {
+                ec.wake(gr.g)?
+                gr.moe_cache = .Some(move ec)
+            } catch {
+                err => {
+                    gr.moe_cache = .Some(move ec)
+                    fail err
+                }
+            }
+        }
+    } catch {
+        err => {
+            gr.release_local_bufs()
+            fail err
         }
     }
     gr.prefix_len = 0
@@ -478,15 +629,25 @@ priv fn Graph.wake_local(mut gr: Graph) needs { GpuSys } fails { GpuError } {
 pub fn Graph.wake(mut gr: Graph) needs { GpuSys } fails { GpuError } {
     if !gr.sleeping { return }
     let sent: u64 = 0
+    let send_err: Option<GpuError> = .None
     for p in gr.peers {
-        p.wake_send()?
-        sent += 1
+        try {
+            p.wake_send()?
+            sent += 1
+        } catch {
+            err => {
+                send_err = .Some(err)
+                break
+            }
+        }
     }
     let local_err: Option<GpuError> = .None
-    try {
-        gr.wake_local()?
-    } catch {
-        err => { local_err = .Some(err) }
+    if send_err is .None {
+        try {
+            gr.wake_local()?
+        } catch {
+            err => { local_err = .Some(err) }
+        }
     }
     let peer_err: Option<GpuError> = .None
     for i in 0u64..sent {
@@ -496,8 +657,20 @@ pub fn Graph.wake(mut gr: Graph) needs { GpuSys } fails { GpuError } {
             err => { if peer_err is .None { peer_err = .Some(err) } }
         }
     }
-    if local_err is .Some(err) { fail err }
-    if peer_err is .Some(err) { fail err }
+    if send_err is .Some(err) {
+        gr.sleep()
+        gr.disconnect_peers()
+        fail err
+    }
+    if local_err is .Some(err) {
+        gr.sleep()
+        fail err
+    }
+    if peer_err is .Some(err) {
+        gr.sleep()
+        gr.disconnect_peers()
+        fail err
+    }
 }
 
 /// Writes `vals` as u32 words at the start of `b`, through the reused host buffer.
